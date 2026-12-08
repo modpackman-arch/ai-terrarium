@@ -1,0 +1,448 @@
+const el = id => document.getElementById(id);
+const canvas = el("map");
+const background = document.createElement("canvas");
+const palette = ["#9ef2d1", "#f1cd91", "#9dcff9", "#e0aef4", "#f9989b", "#d1e993", "#ffa989", "#aeb5fb", "#9de8ee", "#faafd8", "#eddfba", "#78deaf"];
+const fileActions = new Set(["read_file", "write_file", "append_file"]);
+const communication = new Set(["signal", "answer_signal", "mark", "answer_mark", "direct", "create_group", "group_post", "invite", "join_group", "leave_group"]);
+const actionNames = {
+  read_file: "Read a file", write_file: "Saved a file", append_file: "Appended to a file",
+  move: "Exploring", mark: "Left a mark", answer_mark: "Replied to a mark", direct: "Private message",
+  remember: "Saved a memory", answer_signal: "Signal reply", inspect: "Inspected a tile", wait: "Waiting",
+  reasoning_attempt: "Thinking pass", group_post: "Group message", create_group: "Created a group", invite: "Invited to a group",
+  join_group: "Joined a group", leave_group: "Left a group", offline: "Offline", invalid: "Invalid action"
+};
+let state = {width: 64, height: 40, seed: 41, status: "ready", agents: [], marks: [], groups: []};
+let events = [];
+let cursor = 0;
+let selected = null;
+let trails = {};
+let terrainKey = "";
+let reconnect = null;
+let agentList = "";
+let rosterKey = "";
+let workspaceKey = "";
+let selectedFile = null;
+const clock = new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
+
+function color(id) {
+  return palette[(Number(id) - 1) % palette.length] || palette[0];
+}
+
+function node(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+function valueAt(x, y) {
+  const phase = (state.seed % 1024) / 111;
+  return Math.sin(x / 8 + y / 13 + phase) + Math.cos(y / 7 - x / 16 + phase)
+    + .42 * Math.sin((x + y) / 3 + phase) + .17 * Math.cos((2 * x - y) / 2 + phase);
+}
+
+function paintTerrain(w, h) {
+  const key = [state.seed, w, h].join("/");
+  if (key === terrainKey) return;
+  terrainKey = key;
+  background.width = w;
+  background.height = h;
+  const ctx = background.getContext("2d");
+  const dx = w / state.width;
+  const dy = h / state.height;
+
+  for (let y = 0; y < state.height; y++) {
+    for (let x = 0; x < state.width; x++) {
+      const v = valueAt(x, y);
+      const hash = Math.abs(Math.sin(x * 17.124 + y * 73.31) * 18637.31) % 1;
+      const rgb = v < -1.05 ? [25, 65, 67] : v < .25 ? [57, 92, 78] : v < 1.27 ? [43, 73, 56] : [78, 91, 57];
+      const grain = (hash - .5) * 13 + Math.abs(v) * 4;
+      ctx.fillStyle = "rgb(" + rgb.map(c => Math.round(c + grain)).join(",") + ")";
+      const cx = x * dx, cy = y * dy;
+      ctx.fillRect(Math.floor(cx), Math.floor(cy), Math.ceil(dx) + 1, Math.ceil(dy) + 1);
+      if (hash < .57 && (v > .25 || v < -1.05)) {
+        ctx.fillStyle = v < -1.05 ? "#95d1c51b" : "#d2e6b51a";
+        ctx.fillRect(cx + dx * .26, cy + dy * hash, dx * (v < -1.05 ? .47 : .14), Math.max(1, dy * .12));
+      }
+      ctx.strokeStyle = "#a7c5aa0d";
+      ctx.strokeRect(cx, cy, dx, dy);
+      if (x === 0 || y === 0) continue;
+      if (Math.floor(v * 4) !== Math.floor(valueAt(x - 1, y) * 4)) {
+        ctx.fillStyle = "#cde5be19";
+        ctx.fillRect(cx, cy, Math.max(1, dx * .065), dy);
+      }
+      if (Math.floor(v * 4) !== Math.floor(valueAt(x, y - 1) * 4)) {
+        ctx.fillStyle = "#cde5be19";
+        ctx.fillRect(cx, cy, dx, Math.max(1, dy * .065));
+      }
+    }
+  }
+
+  ctx.strokeStyle = "#a7c5aa44";
+  ctx.lineWidth = 1;
+  for (let x = 8; x < state.width; x += 8) {
+    ctx.beginPath(); ctx.moveTo(dx * x, 0); ctx.lineTo(dx * x, h); ctx.stroke();
+  }
+  for (let y = 8; y < state.height; y += 8) {
+    ctx.beginPath(); ctx.moveTo(0, dy * y); ctx.lineTo(w, dy * y); ctx.stroke();
+  }
+  const vignette = ctx.createRadialGradient(w / 2, h / 2, h * .2, w / 2, h / 2, w * .65);
+  vignette.addColorStop(0, "#0d1a1800");
+  vignette.addColorStop(1, "#0d1a1899");
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, w, h);
+}
+
+function draw() {
+  const dpr = Math.min(devicePixelRatio, 2);
+  const w = Math.round(canvas.clientWidth * dpr);
+  const h = Math.round(canvas.clientHeight * dpr);
+  if (!w || !h) return;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext("2d");
+  paintTerrain(w, h);
+  ctx.drawImage(background, 0, 0);
+  const dx = w / state.width, dy = h / state.height;
+  if (state.workspace) {
+    const {x, y, radius} = state.workspace;
+    const side = radius * 2 + 1;
+    ctx.fillStyle = "#edc58e16";
+    ctx.fillRect((x - radius) * dx, (y - radius) * dy, side * dx, side * dy);
+    ctx.strokeStyle = "#edc58ec4";
+    ctx.lineWidth = dpr;
+    ctx.setLineDash([4 * dpr, 3 * dpr]);
+    ctx.strokeRect((x - radius) * dx, (y - radius) * dy, side * dx, side * dy);
+    ctx.setLineDash([]);
+  }
+  if (el("trails").checked) {
+    for (const [id, path] of Object.entries(trails)) {
+      ctx.globalAlpha = id === selected ? .88 : .42;
+      ctx.beginPath();
+      for (const [x, y] of path) ctx.lineTo((x + .5) * dx, (y + .5) * dy);
+      ctx.strokeStyle = color(id);
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+  for (const mark of state.marks) {
+    ctx.save();
+    ctx.translate((mark.x + .5) * dx, (mark.y + .5) * dy);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = "#eac889";
+    ctx.fillRect(-2.5 * dpr, -2.5 * dpr, 5 * dpr, 5 * dpr);
+    ctx.restore();
+  }
+  for (const a of state.agents) {
+    const x = (a.x + .5) * dx, y = (a.y + .5) * dy;
+    const radius = (a.id === selected ? 7 : 5) * dpr;
+    ctx.beginPath(); ctx.arc(x, y, radius + 3 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = "#092421cc"; ctx.fill();
+    ctx.lineWidth = (a.id === selected ? 2 : 1) * dpr;
+    ctx.strokeStyle = color(a.id); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, y, radius - 2 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = color(a.id); ctx.fill();
+    if (w / dpr > 480 || selected === a.id) {
+      ctx.font = (10 * dpr) + "px monospace";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = 3 * dpr; ctx.strokeStyle = "#0d1a18";
+      ctx.strokeText(a.id, x + 13 * dpr, y);
+      ctx.fillText(a.id, x + 13 * dpr, y);
+    }
+  }
+}
+
+function selectAgent(id) {
+  selected = id;
+  renderRoster();
+  renderFeed();
+  draw();
+}
+
+function renderRoster() {
+  const key = JSON.stringify([selected, state.agents]);
+  if (key === rosterKey) return;
+  rosterKey = key;
+  const list = el("roster-list");
+  const focusedAgent = document.activeElement.dataset.agent;
+  const scroll = list.scrollTop;
+  const elements = state.agents.map(a => {
+    const row = node("button", undefined, "roster-row" + (a.id === selected ? " selected" : ""));
+    row.type = "button";
+    row.dataset.agent = a.id;
+    row.setAttribute("aria-pressed", String(a.id === selected));
+    const dot = node("i", undefined, "dot");
+    dot.style.setProperty("--dot", color(a.id));
+    const name = node("strong", "Agent " + a.id);
+    const current = a.joined > state.round ? "Next round" : a.provider && !a.connected ? "Offline" : actionNames[a.last] || a.last;
+    row.append(dot, name, node("span", current));
+    row.onclick = () => selectAgent(a.id);
+    return row;
+  });
+  list.replaceChildren(...(elements.length ? elements : [node("p", "Start a model run or demo to see agents here.", "empty")]));
+  list.scrollTop = scroll;
+  if (focusedAgent) list.querySelector('[data-agent="' + focusedAgent + '"]')?.focus({preventScroll: true});
+  const agent = state.agents.find(a => a.id === selected);
+  const detail = el("agent-detail");
+  detail.hidden = !agent;
+  if (!agent) return;
+  const elementsDetail = [
+    node("strong", "Agent " + agent.id + " · " + (agent.provider === "openai" ? "OpenAI" : agent.provider === "anthropic" ? "Anthropic" : state.mode === "demo" ? "Demo" : "Local")),
+    node("p", "Position " + agent.x + ", " + agent.y + " · " + agent.contacts.length + " known contacts"),
+    node("p", agent.notes.length ? "Latest memory · " + agent.notes.at(-1) : "No saved memory")
+  ];
+  if (agent.provider) {
+    elementsDetail.push(node("p", agent.calls + " / " + agent.budget + " API calls"));
+    if (!agent.connected && agent.calls < agent.budget && ["running", "paused"].includes(state.status)) {
+      const button = node("button", "Reconnect", "button small secondary");
+      button.onclick = () => guestDialog(agent);
+      elementsDetail.push(button);
+    }
+  }
+  detail.replaceChildren(...elementsDetail);
+}
+
+function renderWorkspace() {
+  const workspace = state.workspace;
+  const key = JSON.stringify([workspace, selectedFile]);
+  if (workspaceKey === key) return;
+  workspaceKey = key;
+  const files = workspace?.files || [];
+  const list = el("workspace-files");
+  const file = files.find(item => item.name === selectedFile) || files[0];
+  const found = workspace?.discovered.length || 0;
+  el("workspace-meta").textContent = workspace
+    ? (found ? found + (found === 1 ? " agent has found the site" : " agents have found the site") : "Hidden site · Undiscovered")
+    : "Start a run to see the hidden site.";
+  el("file-count").hidden = !workspace;
+  el("file-count").textContent = files.length + (files.length === 1 ? " file" : " files");
+  list.hidden = !files.length;
+  const focus = document.activeElement.dataset.file;
+  const buttons = files.map(item => {
+    const button = node("button", item.name, "button subtle file-button");
+    button.type = "button";
+    button.dataset.file = item.name;
+    button.setAttribute("aria-pressed", String(item === file));
+    button.onclick = () => {
+      selectedFile = item.name;
+      renderWorkspace();
+    };
+    return button;
+  });
+  list.replaceChildren(...buttons);
+  if (focus) buttons.find(button => button.dataset.file === focus)?.focus({preventScroll: true});
+  el("workspace-document").hidden = !file;
+  el("file-name").textContent = file?.name || "";
+  el("file-author").textContent = file ? "Last edit by Agent " + file.writer : "";
+  el("file-text").textContent = file?.text || "";
+}
+
+function describe(item) {
+  if (item.kind === "signal") {
+    return item.scope === "private" ? "Private signal → Agent " + item.recipients[0] : "Broadcast signal";
+  }
+  if (item.kind === "answer_signal") return "Agent " + item.agent + " · Signal reply";
+  if (item.workspace_found) return "Agent " + item.agent + " · Found the workspace";
+  const title = item.contact ? "First contact with Agent " + item.to : actionNames[item.kind] || item.kind.replaceAll("_", " ");
+  const destination = item.to && item.kind === "direct" ? " → " + item.to : "";
+  return (item.agent ? "Agent " + item.agent + " · " : "") + title + destination + (item.file ? " · " + item.file : "");
+}
+
+function renderFeed() {
+  const mode = el("filter").value;
+  const feed = el("feed");
+  const position = feed.scrollTop;
+  const open = new Set([...feed.querySelectorAll("details[open]")].map(detail => detail.dataset.seq));
+  const items = events.filter(item => {
+    if (item.kind === "observation") return false;
+    if (mode === "reasoning") return Boolean(item.reasoning);
+    if (mode === "comms") return communication.has(item.kind);
+    if (mode === "workspace") return item.workspace_found || fileActions.has(item.kind) || Boolean(item.file);
+    if (mode === "agent") return selected && (item.agent === selected || item.to === selected || item.recipients?.includes(selected));
+    return true;
+  }).slice(-75).reverse();
+  feed.replaceChildren(...(items.length ? items.map(item => {
+    const record = node("article", undefined, "feed-item");
+    if (item.kind === "signal" || item.kind === "answer_signal") record.classList.add("intervention");
+    const heading = node("div", undefined, "feed-head");
+    heading.append(node("strong", describe(item)), node("time", clock.format(item.time * 1000)));
+    record.append(heading);
+    if (item.text || item.direction) record.append(node("p", item.text || "Moved " + item.direction + "."));
+    if (item.quoted) record.append(node("p", "In reply to “" + item.quoted + "”"));
+    if (item.reasoning) {
+      const details = node("details");
+      details.dataset.seq = String(item.seq);
+      details.open = mode === "reasoning" || open.has(String(item.seq));
+      details.append(node("summary", item.reasoning_label), node("p", item.reasoning));
+      record.append(details);
+    }
+    return record;
+  }) : [node("p", mode === "reasoning" ? "Reasoning appears when a model returns it." : "No matching events yet.", "empty")]));
+  feed.scrollTop = position;
+}
+
+function update(payload) {
+  if (state.id !== payload.state.id) {
+    events = [];
+    cursor = 0;
+    selected = null;
+    selectedFile = null;
+    trails = {};
+  }
+  state = payload.state;
+  const newEvents = (payload.events || []).filter(item => item.seq > cursor);
+  if (newEvents.length) {
+    cursor = newEvents.at(-1).seq;
+    events = events.concat(newEvents).slice(-1200);
+  }
+  for (const a of state.agents) {
+    const path = trails[a.id] ||= [];
+    const last = path.at(-1);
+    if (!last || a.x !== last[0] || a.y !== last[1]) {
+      path.push([a.x, a.y]);
+      if (path.length > 100) path.shift();
+    }
+  }
+  const open = ["running", "paused"].includes(state.status);
+  const tags = {ready: "FIELD PREVIEW", running: "LIVE RUN", paused: "PAUSED", finished: "RUN ENDED"};
+  el("map-status").textContent = tags[state.status];
+  el("map-info").textContent = state.width + " × " + state.height + " cells · Seed " + state.seed;
+  el("run-name").textContent = state.id ? "RUN " + String(state.id).padStart(3, "0") + (state.mode === "demo" ? " / SCRIPTED DEMO" : " / MODEL") : "OBSERVATION LAB";
+  el("agent-count").textContent = state.agents.length;
+  el("round-count").textContent = state.round || "—";
+  el("turn-count").textContent = state.turns || "0";
+  el("group-count").textContent = state.groups.length;
+  el("notice").hidden = !state.reason;
+  el("notice").textContent = state.reason;
+  el("new-run").disabled = open;
+  el("new-guest").disabled = !open || state.mode !== "model" || state.agents.length >= 12;
+  el("play-pause").hidden = !open;
+  el("play-pause").textContent = state.status === "paused" ? "Resume" : "Pause";
+  el("end").hidden = !open;
+  el("export").hidden = !state.id;
+  if (state.id) el("export").href = "/api/runs/" + state.id + "/export";
+  for (const control of ["recipient", "message", "send"]) el(control).disabled = !open;
+  const list = state.agents.map(a => a.id).join(",");
+  if (agentList !== list) {
+    agentList = list;
+    const before = el("recipient").value;
+    const recipients = [new Option("All agents", ""), ...state.agents.map(a => new Option("Agent " + a.id + " · private", a.id))];
+    el("recipient").replaceChildren(...recipients);
+    if (state.agents.some(a => a.id === before)) el("recipient").value = before;
+  }
+  renderRoster();
+  renderWorkspace();
+  if (newEvents.some(event => event.kind !== "observation") || !events.length) renderFeed();
+  draw();
+}
+
+async function api(path, data) {
+  const response = await fetch(path, data === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data),
+  });
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.detail || "Request failed.");
+  return value;
+}
+
+function connect() {
+  const log = new URLSearchParams({run: state.id || "", after: cursor});
+  const ws = new WebSocket("ws://" + location.host + "/ws?" + log);
+  ws.onopen = () => { el("connection").classList.add("connected"); el("connection").lastChild.textContent = " Local"; };
+  ws.onmessage = message => update(JSON.parse(message.data));
+  ws.onclose = () => {
+    el("connection").classList.remove("connected");
+    el("connection").lastChild.textContent = " Reconnecting";
+    setTimeout(connect, 1300);
+  };
+}
+
+async function control(command) {
+  try {
+    update({state: await api("/api/runs/" + state.id + "/" + command, {})});
+  } catch (error) {
+    el("notice").hidden = false;
+    el("notice").textContent = error.message;
+  }
+}
+
+function guestDialog(agent = null) {
+  reconnect = agent?.id || null;
+  el("guest-title").textContent = agent ? "Reconnect Agent " + agent.id : "Add an agent";
+  el("guest-submit").textContent = agent ? "Reconnect agent" : "Add agent";
+  el("provider").disabled = Boolean(agent);
+  if (agent) el("provider").value = agent.provider;
+  el("budget-field").hidden = Boolean(agent);
+  el("guest-error").textContent = "";
+  el("key").value = "";
+  el("guest-dialog").showModal();
+}
+
+el("new-run").onclick = () => { el("run-error").textContent = ""; el("run-dialog").showModal(); };
+el("new-guest").onclick = () => guestDialog();
+el("guest-dialog").addEventListener("close", () => { el("key").value = ""; });
+for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => el(button.dataset.close).close();
+el("play-pause").onclick = () => control(state.status === "paused" ? "resume" : "pause");
+el("end").onclick = () => { if (window.confirm("End this run? Its activity log will still be available to export.")) control("end"); };
+el("filter").onchange = renderFeed;
+el("trails").onchange = draw;
+el("message").oninput = () => { el("counter").textContent = el("message").value.length + " / 500"; };
+el("run-form").onsubmit = async event => {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  try {
+    const next = await api("/api/runs", {
+      mode: el("mode").value, seed: Number(el("seed").value),
+      agents: Number(el("initial").value), reasoning: el("reason").checked,
+    });
+    update({state: next});
+    el("run-dialog").close();
+  } catch (error) { el("run-error").textContent = error.message; }
+  finally { button.disabled = false; }
+};
+el("guest-form").onsubmit = async event => {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  try {
+    const next = await api("/api/guests", {
+      run_id: state.id, provider: el("provider").value, api_key: el("key").value,
+      budget: Number(el("budget").value), reconnect,
+    });
+    update({state: next});
+    el("guest-dialog").close();
+  } catch (error) { el("guest-error").textContent = error.message; }
+  finally { el("key").value = ""; button.disabled = false; }
+};
+el("signal").onsubmit = async event => {
+  event.preventDefault();
+  const button = el("send");
+  button.disabled = true;
+  const recipient = el("recipient").value;
+  const message = el("message").value;
+  try {
+    const result = await api("/api/signals", {run_id: state.id, text: message, recipient: recipient || null});
+    if (el("message").value === message) {
+      el("message").value = "";
+      el("message").oninput();
+    }
+    el("signal-status").textContent = recipient ? "Queued for Agent " + recipient + "." : "Queued for " + result.recipients.length + " agents.";
+  } catch (error) { el("signal-status").textContent = error.message; }
+  finally { button.disabled = !["running", "paused"].includes(state.status); }
+};
+canvas.onpointerdown = event => {
+  const rect = canvas.getBoundingClientRect();
+  const px = (event.clientX - rect.left) / rect.width * state.width;
+  const py = (event.clientY - rect.top) / rect.height * state.height;
+  const nearest = state.agents.map(a => [Math.hypot(a.x + .5 - px, a.y + .5 - py), a.id]).sort((a, b) => a[0] - b[0])[0];
+  if (nearest && nearest[0] < 1.7) selectAgent(nearest[1]);
+};
+new ResizeObserver(draw).observe(canvas);
+api("/api/state").then(payload => {
+  el("engine").textContent = payload.model;
+  update(payload);
+}).catch(() => {}).finally(connect);

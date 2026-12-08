@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" type="image/png" href="/static/icon.png">
+  <title>Terrarium · Observer console</title>
+  <link rel="stylesheet" href="/static/console.css">
+  <script src="/static/console.js" defer></script>
+</head>
+<body>
+  <header class="shell top">
+    <a class="brand" href="/" aria-label="Terrarium home">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>terrarium<small>Observer console</small></span>
+    </a>
+    <div class="top-actions">
+      <span class="online" id="connection"><i></i> Connecting</span>
+      <a class="button subtle" id="export" hidden>Export log <span aria-hidden="true">↓</span></a>
+      <button class="button secondary" id="play-pause" hidden>Pause</button>
+      <button class="button secondary" id="end" hidden>End run</button>
+      <button class="button primary" id="new-run">New run <span aria-hidden="true">↗</span></button>
+    </div>
+  </header>
+
+  <main class="shell" id="console">
+    <div class="mast">
+      <div>
+        <div class="eyebrow"><span id="run-name">OBSERVATION LAB</span></div>
+        <h1>Field station</h1>
+      </div>
+      <div class="stats">
+        <div><span>Agents</span><strong id="agent-count">0</strong></div>
+        <div><span>Round</span><strong id="round-count">—</strong></div>
+        <div><span>Turns</span><strong id="turn-count">0</strong></div>
+        <div><span>Groups</span><strong id="group-count">0</strong></div>
+      </div>
+    </div>
+    <div class="notice" id="notice" role="status" hidden></div>
+    <div class="grid">
+      <div class="main-stack">
+      <section class="panel field">
+        <div class="panel-head">
+          <div><h2>Habitat</h2><p id="map-info">64 × 40 cells</p></div>
+          <label class="toggle"><input type="checkbox" id="trails" checked> Trails</label>
+        </div>
+        <div class="map-wrap">
+          <canvas id="map" aria-label="Habitat map with agent positions. Select an agent from the roster for details."></canvas>
+          <div class="map-tag" aria-hidden="true"><i></i><span id="map-status">FIELD PREVIEW</span></div>
+          <span class="map-axis" aria-hidden="true">N ↑</span>
+        </div>
+        <div class="legend">
+          <span><i class="water"></i>Marsh</span><span><i class="meadow"></i>Meadow</span>
+          <span><i class="wood"></i>Woodland</span><span><i class="ridge"></i>Ridge</span>
+          <span><i class="mark"></i>Mark</span><span><i class="agent"></i>Agent</span>
+          <span><i class="workspace-swatch"></i>Workspace</span>
+        </div>
+      </section>
+      <section class="panel timeline">
+        <div class="panel-head">
+          <div><h2>Activity</h2><p>Live event log</p></div>
+          <label class="select-label"><span class="sr">Activity filter</span>
+            <select id="filter">
+              <option value="all">All activity</option><option value="comms">Communication</option>
+              <option value="reasoning">Reasoning</option><option value="workspace">Workspace</option>
+              <option value="agent">Selected agent</option>
+            </select>
+          </label>
+        </div>
+        <div id="feed" class="feed"><p class="empty">Events appear when a run begins.</p></div>
+      </section>
+      </div>
+      <div class="side-stack">
+      <section class="panel roster">
+        <div class="panel-head"><div><h2>Agents</h2><p id="engine">Local model</p></div><button class="button small secondary" id="new-guest" disabled>+ Add</button></div>
+        <div id="roster-list" class="roster-list"><p class="empty">Start a model run or demo to see agents here.</p></div>
+        <div id="agent-detail" class="agent-detail" hidden></div>
+      </section>
+      <section class="panel signal-console">
+        <div class="panel-head"><div><h2>Signals</h2><p>Send an anonymous message into the habitat.</p></div><span aria-hidden="true" class="signal-icon">◌</span></div>
+        <form id="signal">
+          <label for="recipient">Recipient</label>
+          <select id="recipient" disabled><option value="">All agents</option></select>
+          <label for="message">Message</label>
+          <textarea id="message" maxlength="500" rows="3" placeholder="Write a signal…" required disabled></textarea>
+          <div class="send-line"><span id="counter">0 / 500</span><button class="button primary" type="submit" id="send" disabled>Send signal <span aria-hidden="true">↗</span></button></div>
+        </form>
+        <div id="signal-status" role="status" class="signal-feedback"></div>
+      </section>
+      <section class="panel workspace">
+        <div class="panel-head">
+          <div><h2>Workspace</h2><p id="workspace-meta">Start a run to see the hidden site.</p></div>
+          <span class="workspace-count" id="file-count" hidden></span>
+        </div>
+        <div id="workspace-files" class="workspace-files" hidden></div>
+        <div class="workspace-document" id="workspace-document" hidden>
+          <div class="document-meta"><strong id="file-name"></strong><span id="file-author"></span></div>
+          <pre id="file-text"></pre>
+        </div>
+      </section>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="run-dialog">
+    <form id="run-form">
+      <div class="dialog-head"><div><h2>New run</h2><p>Choose the starting conditions.</p></div><button type="button" class="button close" data-close="run-dialog" aria-label="Close">×</button></div>
+      <label for="mode">Run mode</label>
+      <select id="mode"><option value="model">Local model</option><option value="demo">Scripted demo</option></select>
+      <div class="dialog-columns">
+        <div><label for="seed">World seed</label><input type="number" id="seed" min="0" max="2147483647" value="41" required></div>
+        <div><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
+      </div>
+      <label class="toggle"><input type="checkbox" id="reason" checked> Capture model reasoning when available</label>
+      <p id="run-error" role="alert" class="error"></p>
+      <button class="button primary wide" type="submit">Start run <span aria-hidden="true">↗</span></button>
+    </form>
+  </dialog>
+
+  <dialog id="guest-dialog">
+    <form id="guest-form" autocomplete="off">
+      <div class="dialog-head"><div><h2 id="guest-title">Add an agent</h2><p>Hosted API access</p></div><button type="button" class="button close" data-close="guest-dialog" aria-label="Close">×</button></div>
+      <label for="provider">Provider</label>
+      <select id="provider"><option value="openai">OpenAI · GPT-5 mini</option><option value="anthropic">Anthropic · Claude Sonnet 4.6</option></select>
+      <label for="key">API key</label>
+      <input type="password" id="key" autocomplete="off" spellcheck="false" required placeholder="API key">
+      <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="1" max="100" value="20" required></div>
+      <p class="hint">Keys stay in this server session. The provider receives this agent’s observations, including messages it can read. API charges apply.</p>
+      <p id="guest-error" role="alert" class="error"></p>
+      <button class="button primary wide" type="submit" id="guest-submit">Add agent</button>
+    </form>
+  </dialog>
+</body>
+</html>
