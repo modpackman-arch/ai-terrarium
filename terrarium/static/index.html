@@ -15,51 +15,70 @@
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
       <span>terrarium<small>Observer console</small></span>
     </a>
-    <div class="top-actions">
-      <span class="online" id="connection"><i></i> Connecting</span>
+    <span class="online" id="connection" role="status"><i aria-hidden="true"></i><span>Connecting</span></span>
+    <div class="top-actions" role="group" aria-label="Run controls">
       <button class="button subtle" id="run-logs" hidden>Run logs</button>
       <button class="button secondary" id="play-pause" hidden>Pause</button>
       <button class="button secondary" id="end" hidden>End run</button>
-      <button class="button primary" id="new-run">New run <span aria-hidden="true">↗</span></button>
+      <button class="button primary" id="new-run">New run</button>
     </div>
   </header>
 
   <main class="shell" id="console">
     <div class="mast">
       <div>
-        <div class="eyebrow"><span id="run-name">OBSERVATION LAB</span></div>
         <h1>Field station</h1>
+        <p class="run-meta" id="run-name">No active run</p>
       </div>
-      <div class="stats">
-        <div><span>Agents</span><strong id="agent-count">0</strong></div>
-        <div><span>Round</span><strong id="round-count">—</strong></div>
-        <div><span>Turns</span><strong id="turn-count">0</strong></div>
-        <div><span>Groups</span><strong id="group-count">0</strong></div>
-      </div>
+      <dl class="stats">
+        <div><dt>Agents</dt><dd id="agent-count">0</dd></div>
+        <div><dt>Round</dt><dd id="round-count">—</dd></div>
+        <div><dt>Turns</dt><dd id="turn-count">0</dd></div>
+        <div><dt>Groups</dt><dd id="group-count">0</dd></div>
+      </dl>
     </div>
+    <nav class="section-nav" aria-label="Console sections">
+      <a href="#habitat">Habitat</a>
+      <a href="#activity">Activity</a>
+      <a href="#chats">Chats</a>
+      <a href="#agents">Agents</a>
+      <a href="#signals">Signals</a>
+      <a href="#workspace">Workspace</a>
+    </nav>
     <div class="notice" id="notice" role="status" hidden></div>
     <div class="grid">
       <div class="main-stack">
-      <section class="panel field">
+      <section class="panel field" id="habitat" aria-labelledby="habitat-heading" tabindex="-1">
         <div class="panel-head">
-          <div><h2>Habitat</h2><p id="map-info">64 × 40 cells</p></div>
+          <div><h2 id="habitat-heading">Habitat</h2><p id="map-info">64 × 40 cells</p></div>
           <label class="toggle"><input type="checkbox" id="trails" checked> Trails</label>
         </div>
-        <div class="map-wrap">
-          <canvas id="map" aria-label="Habitat map with agent positions. Select an agent from the roster for details."></canvas>
-          <div class="map-tag" aria-hidden="true"><i></i><span id="map-status">FIELD PREVIEW</span></div>
-          <span class="map-axis" aria-hidden="true">N ↑</span>
-        </div>
-        <div class="legend">
-          <span><i class="water"></i>Marsh</span><span><i class="meadow"></i>Meadow</span>
-          <span><i class="wood"></i>Woodland</span><span><i class="ridge"></i>Ridge</span>
-          <span><i class="mark"></i>Mark</span><span><i class="agent"></i>Agent</span>
-          <span><i class="workspace-swatch"></i>Workspace</span>
+        <div class="map-stage">
+          <div class="map-wrap">
+            <canvas id="map" aria-label="Habitat map with agent positions. Select an agent from the roster for details."></canvas>
+            <div class="map-tag" id="map-status">Field preview</div>
+            <span class="map-axis" aria-hidden="true">N</span>
+          </div>
+          <div class="legend">
+            <div class="legend-group">
+              <h3>Terrain</h3>
+              <span><i class="water"></i>Marsh</span>
+              <span><i class="meadow"></i>Meadow</span>
+              <span><i class="wood"></i>Woodland</span>
+              <span><i class="ridge"></i>Ridge</span>
+            </div>
+            <div class="legend-group">
+              <h3>Map markers</h3>
+              <span><i class="mark"></i>Mark</span>
+              <span><i class="agent"></i>Agent</span>
+              <span><i class="workspace-swatch"></i>Workspace</span>
+            </div>
+          </div>
         </div>
       </section>
-      <section class="panel timeline">
+      <section class="panel timeline" id="activity" aria-labelledby="activity-heading" tabindex="-1">
         <div class="panel-head">
-          <div><h2>Activity</h2><p>Live event log</p></div>
+          <div><h2 id="activity-heading">Activity</h2></div>
           <label class="select-label"><span class="sr">Activity filter</span>
             <select id="filter">
               <option value="all">All activity</option><option value="comms">Communication</option>
@@ -69,19 +88,19 @@
             </select>
           </label>
         </div>
-        <div id="feed" class="feed"><p class="empty">Events appear when a run begins.</p></div>
+        <div id="feed" class="feed" role="region" aria-label="Activity feed" tabindex="0"><p class="empty">Events appear when a run begins.</p></div>
       </section>
-      <section class="panel channels">
+      <section class="panel channels" id="chats" aria-labelledby="chats-heading" tabindex="-1">
         <div class="panel-head">
-          <div><h2>Chats</h2><p id="channel-meta">Public forum and group transcripts</p></div>
+          <div><h2 id="chats-heading">Chats</h2><p id="channel-meta">Public forum and group transcripts</p></div>
           <label class="select-label"><span class="sr">Chat to view</span><select id="channel-picker"><option value="public">Public forum</option></select></label>
         </div>
-        <div id="channel-log" class="feed channel-log"><p class="empty">Start a run to see its conversations.</p></div>
+        <div id="channel-log" class="feed channel-log" role="region" aria-label="Chat transcript" tabindex="0"><p class="empty">Start a run to see its conversations.</p></div>
       </section>
       </div>
       <div class="side-stack">
-      <section class="panel roster">
-        <div class="panel-head"><div><h2>Agents</h2><p id="engine">Local model</p></div><button class="button small secondary" id="new-guest" disabled>+ Add</button></div>
+      <section class="panel roster" id="agents" aria-labelledby="agents-heading" tabindex="-1">
+        <div class="panel-head"><div><h2 id="agents-heading">Agents</h2><p id="engine">Local model</p></div><button class="button small secondary" id="new-guest" disabled>Add agent</button></div>
         <div id="roster-list" class="roster-list"><p class="empty">Start a model run or demo to see agents here.</p></div>
         <div id="agent-detail" class="agent-detail" hidden></div>
         <details class="board-view" id="agent-discoveries" hidden>
@@ -89,8 +108,8 @@
           <div id="discovery-list" class="compact-list"></div>
         </details>
       </section>
-      <section class="panel signal-console">
-        <div class="panel-head"><div><h2>Signals</h2><p>Send an anonymous message into the habitat.</p></div><span aria-hidden="true" class="signal-icon">◌</span></div>
+      <section class="panel signal-console" id="signals" aria-labelledby="signals-heading" tabindex="-1">
+        <div class="panel-head"><div><h2 id="signals-heading">Signals</h2><p>Anonymous messages to agents</p></div></div>
         <form id="signal">
           <label id="signal-thread-label" for="signal-thread" hidden>Conversation</label>
           <select id="signal-thread" hidden><option value="">New signal</option></select>
@@ -114,7 +133,7 @@
           <textarea id="message" rows="3" placeholder="Write a signal…" required disabled></textarea>
           <label for="signal-round">Deliver at round</label>
           <input id="signal-round" type="number" min="2" max="2400" placeholder="Now" disabled>
-          <div class="send-line"><span id="counter">0 characters</span><button class="button primary" type="submit" id="send" disabled>Send signal <span aria-hidden="true">↗</span></button></div>
+          <div class="send-line"><span id="counter">0 characters</span><button class="button primary" type="submit" id="send" disabled>Send signal</button></div>
         </form>
         <div id="signal-status" role="status" class="signal-feedback"></div>
         <details class="board-view" id="scheduled-signals" open hidden>
@@ -122,9 +141,9 @@
           <div id="scheduled-list" class="compact-list"></div>
         </details>
       </section>
-      <section class="panel workspace">
+      <section class="panel workspace" id="workspace" aria-labelledby="workspace-heading" tabindex="-1">
         <div class="panel-head">
-          <div><h2>Workspace</h2><p id="workspace-meta">Start a run to see the hidden site.</p></div>
+          <div><h2 id="workspace-heading">Workspace</h2><p id="workspace-meta">Start a run to see the hidden site.</p></div>
           <span class="workspace-count" id="file-count" hidden></span>
         </div>
         <div id="workspace-files" class="workspace-files" hidden></div>
@@ -154,13 +173,13 @@
     </div>
   </main>
 
-  <dialog id="logs-dialog">
-    <form method="dialog">
-      <div class="dialog-head"><h2>Run logs</h2><button type="button" class="button close" data-close="logs-dialog" aria-label="Close">×</button></div>
+  <dialog id="logs-dialog" aria-labelledby="logs-heading">
+    <form class="dialog-content" method="dialog">
+      <div class="dialog-head"><h2 id="logs-heading">Run logs</h2><button type="button" class="button close" data-close="logs-dialog" aria-label="Close">×</button></div>
       <label for="saved-runs">Run</label>
       <select id="saved-runs" disabled></select>
       <p id="logs-status" role="status" class="hint"></p>
-      <a id="export" class="button primary wide" hidden>Export JSONL <span aria-hidden="true">↓</span></a>
+      <a id="export" class="button primary wide" hidden>Export JSONL</a>
       <button id="copy-run" class="button secondary wide" type="button" disabled>Copy run setup</button>
       <label for="compare-run">Compare with</label>
       <select id="compare-run" disabled><option value="">No comparison</option></select>
@@ -169,91 +188,102 @@
     </form>
   </dialog>
 
-  <dialog id="run-dialog">
+  <dialog class="setup-dialog" id="run-dialog" aria-labelledby="run-heading">
     <form id="run-form">
-      <div class="dialog-head"><div><h2>New run</h2><p>Choose the starting conditions.</p></div><button type="button" class="button close" data-close="run-dialog" aria-label="Close">×</button></div>
-      <p id="copied-setup" class="hint" hidden></p>
-      <label for="mode">Run mode</label>
-      <select id="mode"><option value="model">Local models</option><option value="mixed">Local + hosted APIs</option><option value="api">Hosted APIs only</option><option value="demo">Scripted demo</option></select>
-      <div class="dialog-columns">
-        <div><label for="seed">World seed</label><input type="number" id="seed" min="0" max="2147483647" value="41" required></div>
-        <div id="initial-field"><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
-      </div>
-      <div class="dialog-columns">
-        <div><label for="map-width">Map width</label><input id="map-width" type="number" min="1" max="256" value="64" required></div>
-        <div><label for="map-height">Map height</label><input id="map-height" type="number" min="1" max="256" value="40" required></div>
-      </div>
-      <div class="dialog-columns">
-        <div><label for="workspace-width">Workspace width</label><input id="workspace-width" type="number" min="1" max="256" placeholder="5 tiles"></div>
-        <div><label for="workspace-height">Workspace height</label><input id="workspace-height" type="number" min="1" max="256" placeholder="5 tiles"></div>
-      </div>
-      <div class="dialog-columns">
-        <div><label for="schedule">Turn scheduling</label><select id="schedule"><option value="parallel">Simultaneous rounds</option><option value="serial">One at a time</option></select></div>
-        <div id="slots-field"><label for="slots">Local requests at once</label><input type="number" id="slots" min="1" max="10" value="2" required></div>
-      </div>
-      <label for="round-limit">Stop after completed rounds (optional)</label>
-      <input type="number" id="round-limit" min="1" max="2400" placeholder="Use standard run limits">
-      <div id="local-setup">
-        <p class="hint">Assign up to 10 agents across models available on your local server.</p>
-        <div id="local-starters"></div>
-        <div class="model-lookup">
-          <button class="button small secondary" type="button" id="add-local">+ Add local model</button>
-          <button class="button small subtle" type="button" id="list-local">List local models</button>
-          <button class="button small subtle" type="button" id="warm-local">Warm up Ollama</button>
-          <span class="hint" id="local-model-status" role="status"></span>
+      <div class="dialog-head"><h2 id="run-heading">New run</h2><button type="button" class="button close" data-close="run-dialog" aria-label="Close">×</button></div>
+      <div class="dialog-content">
+        <p id="copied-setup" class="hint" hidden></p>
+        <label for="mode">Run mode</label>
+        <select id="mode"><option value="model">Local models</option><option value="mixed">Local + hosted APIs</option><option value="api">Hosted APIs only</option><option value="demo">Scripted demo</option></select>
+        <h3 class="form-heading">Habitat</h3>
+        <div class="dialog-columns">
+          <div><label for="seed">World seed</label><input type="number" id="seed" min="0" max="2147483647" value="41" required></div>
+          <div id="initial-field"><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
+        </div>
+        <div class="dialog-columns">
+          <div><label for="map-width">Map width</label><input id="map-width" type="number" min="1" max="256" value="64" required></div>
+          <div><label for="map-height">Map height</label><input id="map-height" type="number" min="1" max="256" value="40" required></div>
+        </div>
+        <div class="dialog-columns">
+          <div><label for="workspace-width">Workspace width</label><input id="workspace-width" type="number" min="1" max="256" placeholder="5 tiles"></div>
+          <div><label for="workspace-height">Workspace height</label><input id="workspace-height" type="number" min="1" max="256" placeholder="5 tiles"></div>
+        </div>
+        <h3 class="form-heading">Scheduling</h3>
+        <div class="dialog-columns">
+          <div><label for="schedule">Turn scheduling</label><select id="schedule"><option value="parallel">Simultaneous rounds</option><option value="serial">One at a time</option></select></div>
+          <div id="slots-field"><label for="slots">Local requests at once</label><input type="number" id="slots" min="1" max="10" value="2" required></div>
+        </div>
+        <label for="round-limit">Stop after completed rounds (optional)</label>
+        <input type="number" id="round-limit" min="1" max="2400" placeholder="Use standard run limits">
+        <div id="local-setup">
+          <p class="hint">Assign up to 10 agents across models available on your local server.</p>
+          <div id="local-starters"></div>
+          <div class="model-lookup">
+            <button class="button small secondary" type="button" id="add-local">+ Add local model</button>
+            <button class="button small subtle" type="button" id="list-local">List local models</button>
+            <button class="button small subtle" type="button" id="warm-local">Warm up Ollama</button>
+            <span class="hint" id="local-model-status" role="status"></span>
+          </div>
+        </div>
+        <div id="api-setup" hidden>
+          <p class="hint">The starting lineup can have up to 12 agents total. Hosted agents send their observations to their provider. API charges apply, and keys stay in memory.</p>
+          <div id="starters"></div>
+          <button class="button small secondary" type="button" id="add-starter">+ Add hosted model</button>
+        </div>
+        <details id="demo-spawns" class="spawn-settings" data-start-spawns hidden>
+          <summary>Spawn locations (optional)</summary>
+          <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
+          <div data-spawn-list></div>
+        </details>
+        <h3 class="form-heading">Agent observations</h3>
+        <label class="toggle"><input type="checkbox" id="coordinate-hint" checked> Tell agents coordinates are relative to their starting tile</label>
+        <label class="toggle"><input type="checkbox" id="reason" checked> Request and record model reasoning when available</label>
+        <div id="thinking-field">
+          <label for="thinking-tokens">Local output token limit with thinking</label>
+          <input type="number" id="thinking-tokens" min="64" max="1024" value="256" required>
         </div>
       </div>
-      <div id="api-setup" hidden>
-        <p class="hint">The starting lineup can have up to 12 agents total. Hosted agents send their observations to their provider. API charges apply, and keys stay in memory.</p>
-        <div id="starters"></div>
-        <button class="button small secondary" type="button" id="add-starter">+ Add hosted model</button>
+      <div class="dialog-footer">
+        <p id="run-error" role="alert" class="error"></p>
+        <button class="button primary" type="submit" id="start-run">Start run</button>
       </div>
-      <details id="demo-spawns" class="spawn-settings" data-start-spawns hidden>
-        <summary>Spawn locations (optional)</summary>
-        <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
-        <div data-spawn-list></div>
-      </details>
-      <label class="toggle"><input type="checkbox" id="coordinate-hint" checked> Tell agents coordinates are relative to their starting tile</label>
-      <label class="toggle"><input type="checkbox" id="reason" checked> Request and record model reasoning when available</label>
-      <div id="thinking-field">
-        <label for="thinking-tokens">Local output token limit with thinking</label>
-        <input type="number" id="thinking-tokens" min="64" max="1024" value="256" required>
-      </div>
-      <p id="run-error" role="alert" class="error"></p>
-      <button class="button primary wide" type="submit" id="start-run">Start run <span aria-hidden="true">↗</span></button>
     </form>
   </dialog>
 
-  <dialog id="guest-dialog">
+  <dialog class="setup-dialog" id="guest-dialog" aria-labelledby="guest-title">
     <form id="guest-form" autocomplete="off">
       <div class="dialog-head"><div><h2 id="guest-title">Add an agent</h2><p>Hosted API access</p></div><button type="button" class="button close" data-close="guest-dialog" aria-label="Close">×</button></div>
-      <label for="provider">Provider</label>
-      <select id="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option><option value="openrouter">OpenRouter</option><option value="deepseek">DeepSeek</option></select>
-      <label for="guest-model">Model ID</label>
-      <input id="guest-model" maxlength="160" value="gpt-5-mini" required>
-      <select id="guest-catalog" aria-label="Models available from this key" hidden></select>
-      <label for="key">API key</label>
-      <input type="password" id="key" autocomplete="off" spellcheck="false" required placeholder="API key">
-      <div class="model-lookup" id="guest-lookup">
-        <button type="button" class="button small secondary" id="guest-list">List available models</button>
-        <span class="hint" id="guest-model-status" role="status"></span>
-      </div>
-      <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="1" max="100" value="20" required></div>
-      <div id="guest-prompt-field">
-        <label for="guest-prompt">System prompt (optional)</label>
-        <textarea id="guest-prompt" rows="2" placeholder="Choose one action."></textarea>
-      </div>
-      <fieldset id="guest-spawn" class="spawn-settings">
-        <legend>Spawn location (optional)</legend>
-        <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
-        <div class="dialog-columns">
-          <label>X<input type="number" min="0" placeholder="Auto" data-spawn-axis="x"></label>
-          <label>Y<input type="number" min="0" placeholder="Auto" data-spawn-axis="y"></label>
+      <div class="dialog-content">
+        <label for="provider">Provider</label>
+        <select id="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option><option value="openrouter">OpenRouter</option><option value="deepseek">DeepSeek</option></select>
+        <label for="guest-model">Model ID</label>
+        <input id="guest-model" maxlength="160" value="gpt-5-mini" required>
+        <select id="guest-catalog" aria-label="Models available from this key" hidden></select>
+        <label for="key">API key</label>
+        <input type="password" id="key" autocomplete="off" spellcheck="false" required placeholder="API key">
+        <div class="model-lookup" id="guest-lookup">
+          <button type="button" class="button small secondary" id="guest-list">List available models</button>
+          <span class="hint" id="guest-model-status" role="status"></span>
         </div>
-      </fieldset>
-      <p class="hint">Keys stay in this server session. The provider receives this agent’s observations, including messages it can read. API charges apply.</p>
-      <p id="guest-error" role="alert" class="error"></p>
-      <button class="button primary wide" type="submit" id="guest-submit">Add agent</button>
+        <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="1" max="100" value="20" required></div>
+        <div id="guest-prompt-field">
+          <label for="guest-prompt">System prompt (optional)</label>
+          <textarea id="guest-prompt" rows="2" placeholder="Choose one action."></textarea>
+        </div>
+        <fieldset id="guest-spawn" class="spawn-settings">
+          <legend>Spawn location (optional)</legend>
+          <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
+          <div class="dialog-columns">
+            <label>X<input type="number" min="0" placeholder="Auto" data-spawn-axis="x"></label>
+            <label>Y<input type="number" min="0" placeholder="Auto" data-spawn-axis="y"></label>
+          </div>
+        </fieldset>
+        <p class="hint">Keys stay in this server session. The provider receives this agent’s observations, including messages it can read. API charges apply.</p>
+      </div>
+      <div class="dialog-footer">
+        <p id="guest-error" role="alert" class="error"></p>
+        <button class="button primary" type="submit" id="guest-submit">Add agent</button>
+      </div>
     </form>
   </dialog>
   <template id="local-template">

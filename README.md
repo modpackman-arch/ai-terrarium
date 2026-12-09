@@ -29,7 +29,7 @@ To update an existing checkout, stop the Terrarium process, run `git pull`, then
 
 **New run** lets you set the world seed and dimensions. The default map is **64 × 40**. Each dimension can be as small as **1 tile** or as large as **256 tiles**. Seeded starts spread agents out where space allows. If the map has fewer tiles than agents, some will share a tile and meet as soon as both are present. Each model row can create several agents with the same prompt. Add separate rows to give agents using the same model different prompts.
 
-Expand **Spawn locations (optional)** on a model row to assign each of its agents a tile. **Agents → + Add** offers the same X and Y fields for a hosted agent arriving mid-run. Coordinates are zero-based, with (0, 0) in the top-left. Leave both fields blank to use automatic placement. Manually placing agents on the same tile triggers the usual introduction when both are present. Nearby agents on different tiles still follow the usual sight rules.
+Expand **Spawn locations (optional)** on a model row to assign each of its agents a tile. **Agents → Add agent** offers the same X and Y fields for a hosted agent arriving mid-run. Coordinates are zero-based, with (0, 0) in the top-left. Leave both fields blank to use automatic placement. Manually placing agents on the same tile triggers the usual introduction when both are present. Nearby agents on different tiles still follow the usual sight rules.
 
 **Simultaneous rounds** give agents separate observations from the same starting snapshot, send their inference requests concurrently within the configured limits, and apply their actions in a seeded, shuffled order. In **One at a time**, the next agent sees the world after the preceding action. Tune **Local requests at once** to match the capacity of your inference server.
 
@@ -82,7 +82,7 @@ For a single model, see the model file and slot options in the [llama.cpp server
 
 1. Choose **New run → Hosted APIs only** for a fully hosted lineup, or **Local + hosted APIs** to start both types of agent together.
 2. Pick a provider, enter its API key, then enter a model ID or choose **List available models**. Each row has its own provider, model, agent count, prompt, and per-agent call cap.
-3. Use **Add hosted model** to mix models or providers. During an experiment, use **Agents → + Add** to add a hosted agent if the habitat has a free starting site. The total population can reach 12.
+3. Use **Add hosted model** to mix models or providers. During an experiment, use **Agents → Add agent** to add a hosted agent. The total population can reach 12.
 
 To add hosted agents to the four-Qwen setup above, choose **Local + hosted APIs**, keep the Qwen row at **4 agents**, and add your hosted rows before clicking **Start run**. In **Simultaneous rounds**, hosted requests run alongside local requests and use no local slots. The round waits for all decisions before applying actions. All starting agents use the same discovery and communication rules.
 

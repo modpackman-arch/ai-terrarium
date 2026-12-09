@@ -92,8 +92,8 @@ function paintTerrain(w, h) {
     for (let x = 0; x < state.width; x++) {
       const v = valueAt(x, y);
       const hash = Math.abs(Math.sin(x * 17.124 + y * 73.31) * 18637.31) % 1;
-      const rgb = v < -1.05 ? [25, 65, 67] : v < .25 ? [57, 92, 78] : v < 1.27 ? [43, 73, 56] : [78, 91, 57];
-      const grain = (hash - .5) * 13 + Math.abs(v) * 4;
+      const rgb = v < -1.05 ? [43, 81, 88] : v < .25 ? [99, 127, 91] : v < 1.27 ? [59, 88, 67] : [133, 119, 73];
+      const grain = (hash - .5) * 10 + Math.abs(v) * 3;
       ctx.fillStyle = "rgb(" + rgb.map(c => Math.round(c + grain)).join(",") + ")";
       const cx = x * dx, cy = y * dy;
       ctx.fillRect(Math.floor(cx), Math.floor(cy), Math.ceil(dx) + 1, Math.ceil(dy) + 1);
@@ -123,11 +123,38 @@ function paintTerrain(w, h) {
   for (let y = 8; y < state.height; y += 8) {
     ctx.beginPath(); ctx.moveTo(0, dy * y); ctx.lineTo(w, dy * y); ctx.stroke();
   }
-  const vignette = ctx.createRadialGradient(w / 2, h / 2, h * .2, w / 2, h / 2, w * .65);
-  vignette.addColorStop(0, "#0d1a1800");
-  vignette.addColorStop(1, "#0d1a1899");
-  ctx.fillStyle = vignette;
-  ctx.fillRect(0, 0, w, h);
+}
+
+function drawAgentLabels(ctx, markers, w, h, scale) {
+  const labels = [];
+  ctx.font = "600 " + (11 * scale) + "px monospace";
+  ctx.textBaseline = "middle";
+  const labelHeight = 16 * scale;
+  const margin = 4 * scale;
+  const distance = 10 * scale;
+  const prioritized = [...markers].sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
+  for (const {id, x, y} of prioritized) {
+    const width = Math.ceil(ctx.measureText(id).width + 8 * scale);
+    const candidates = [[x + distance, y - labelHeight / 2], [x - distance - width, y - labelHeight / 2],
+      [x - width / 2, y + distance], [x - width / 2, y - distance - labelHeight]];
+    const place = candidates.find(([left, top]) => {
+      const right = left + width;
+      const bottom = top + labelHeight;
+      if (left < margin || top < margin || right > w - margin || bottom > h - margin) return false;
+      if (top < 36 * scale && (left < 112 * scale || right > w - 40 * scale)) return false;
+      if (markers.some(marker => marker.id !== id && marker.x >= left - margin && marker.x <= right + margin
+        && marker.y >= top - margin && marker.y <= bottom + margin)) return false;
+      return !labels.some(label => left < label.right + margin && right > label.left - margin
+        && top < label.bottom + margin && bottom > label.top - margin);
+    });
+    if (!place) continue;
+    const [left, top] = place;
+    labels.push({left, top, right: left + width, bottom: top + labelHeight});
+    ctx.fillStyle = "#17221cf0";
+    ctx.fillRect(left, top, width, labelHeight);
+    ctx.fillStyle = color(id);
+    ctx.fillText(id, left + 4 * scale, top + labelHeight / 2);
+  }
 }
 
 function draw() {
@@ -174,23 +201,17 @@ function draw() {
     ctx.fillRect(-2.5 * dpr, -2.5 * dpr, 5 * dpr, 5 * dpr);
     ctx.restore();
   }
-  for (const a of state.agents) {
-    const x = (a.x + .5) * dx, y = (a.y + .5) * dy;
-    const radius = (a.id === selected ? 7 : 5) * dpr;
+  const markers = state.agents.map(agent => ({id: agent.id, x: (agent.x + .5) * dx, y: (agent.y + .5) * dy}));
+  for (const {id, x, y} of markers) {
+    const radius = (id === selected ? 7 : 5) * dpr;
     ctx.beginPath(); ctx.arc(x, y, radius + 3 * dpr, 0, Math.PI * 2);
     ctx.fillStyle = "#092421cc"; ctx.fill();
-    ctx.lineWidth = (a.id === selected ? 2 : 1) * dpr;
-    ctx.strokeStyle = color(a.id); ctx.stroke();
+    ctx.lineWidth = (id === selected ? 2 : 1) * dpr;
+    ctx.strokeStyle = color(id); ctx.stroke();
     ctx.beginPath(); ctx.arc(x, y, radius - 2 * dpr, 0, Math.PI * 2);
-    ctx.fillStyle = color(a.id); ctx.fill();
-    if (w / dpr > 480 || selected === a.id) {
-      ctx.font = (10 * dpr) + "px monospace";
-      ctx.textBaseline = "middle";
-      ctx.lineWidth = 3 * dpr; ctx.strokeStyle = "#0d1a18";
-      ctx.strokeText(a.id, x + 13 * dpr, y);
-      ctx.fillText(a.id, x + 13 * dpr, y);
-    }
+    ctx.fillStyle = color(id); ctx.fill();
   }
+  drawAgentLabels(ctx, markers, w, h, dpr);
 }
 
 function selectAgent(id) {
@@ -430,7 +451,7 @@ function renderSignalAddressing() {
   el("signal-round").min = Math.max(2, state.round + 1);
   el("signal-round").max = state.round_limit ?? 2400;
   el("send").disabled = !open || signalPending;
-  el("send").firstChild.textContent = el("signal-round").value ? "Schedule signal " : thread ? "Send follow-up " : "Send signal ";
+  el("send").textContent = el("signal-round").value ? "Schedule signal" : thread ? "Send follow-up" : "Send signal";
 }
 
 function renderScheduledSignals() {
@@ -672,12 +693,13 @@ function update(payload) {
     }
   }
   const open = ["running", "paused"].includes(state.status);
-  const tags = {ready: "FIELD PREVIEW", running: "LIVE RUN", paused: "PAUSED", finished: "RUN ENDED"};
+  const tags = {ready: "Field preview", running: "Live run", paused: "Paused", finished: "Run ended"};
   el("map-status").textContent = tags[state.status];
-  canvas.parentElement.style.setProperty("--map-ratio", state.width + " / " + state.height);
+  el("map-status").dataset.state = state.status;
+  canvas.parentElement.style.setProperty("--map-ratio", state.width / state.height);
   el("map-info").textContent = state.width + " × " + state.height + " cells · Seed " + state.seed;
-  const labels = {demo: "SCRIPTED DEMO", api: "API ONLY", model: "LOCAL MODEL", mixed: "LOCAL + API"};
-  el("run-name").textContent = state.id ? "RUN " + String(state.id).padStart(3, "0") + " / " + labels[state.mode] : "OBSERVATION LAB";
+  const labels = {demo: "Scripted demo", api: "Hosted APIs only", model: "Local models", mixed: "Local + hosted APIs"};
+  el("run-name").textContent = state.id ? "Run " + String(state.id).padStart(3, "0") + " · " + labels[state.mode] : "No active run";
   el("agent-count").textContent = state.agents.length;
   el("round-count").textContent = state.round_limit
     ? Math.min(state.round, state.round_limit) + " / " + state.round_limit
@@ -736,11 +758,11 @@ async function api(path, data) {
 function connect() {
   const log = new URLSearchParams({run: state.id || "", after: cursor});
   const ws = new WebSocket("ws://" + location.host + "/ws?" + log);
-  ws.onopen = () => { el("connection").classList.add("connected"); el("connection").lastChild.textContent = " Local"; };
+  ws.onopen = () => { el("connection").classList.add("connected"); el("connection").lastElementChild.textContent = "Connected"; };
   ws.onmessage = message => update(JSON.parse(message.data));
   ws.onclose = () => {
     el("connection").classList.remove("connected");
-    el("connection").lastChild.textContent = " Reconnecting";
+    el("connection").lastElementChild.textContent = "Reconnecting";
     setTimeout(connect, 1300);
   };
 }
@@ -914,6 +936,12 @@ function hostedProfiles() {
   });
 }
 
+function openSetup(id) {
+  const dialog = el(id);
+  dialog.showModal();
+  dialog.querySelector(".dialog-content").scrollTop = 0;
+}
+
 function guestDialog(agent = null) {
   reconnect = agent?.id || null;
   el("guest-title").textContent = agent ? "Reconnect Agent " + agent.id : "Add an agent";
@@ -935,14 +963,14 @@ function guestDialog(agent = null) {
   }
   el("guest-error").textContent = "";
   el("key").value = "";
-  el("guest-dialog").showModal();
+  openSetup("guest-dialog");
 }
 
 el("new-run").onclick = () => {
   el("run-error").textContent = "";
   el("copied-setup").hidden = true;
   setRunMode();
-  el("run-dialog").showModal();
+  openSetup("run-dialog");
 };
 el("saved-runs").onchange = () => {
   const id = el("saved-runs").value;
@@ -1033,7 +1061,7 @@ el("copy-run").onclick = async () => {
     copy.hidden = false;
     el("run-error").textContent = "";
     el("logs-dialog").close();
-    el("run-dialog").showModal();
+    openSetup("run-dialog");
   } catch (error) {
     el("logs-status").textContent = error.message;
   } finally {
