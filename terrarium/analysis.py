@@ -5,7 +5,7 @@ from . import workspace
 from .messages import MESSAGE_ACTIONS
 
 MESSAGE_KINDS = MESSAGE_ACTIONS | {"mark", "answer_mark"}
-FILE_EDITS = {"write_file", "append_file", "merge_draft"}
+FILE_EDITS = {"write_file", "append_file", "merge_draft", "make_tool"}
 FAILED = {"invalid", "error", "skipped"}
 
 

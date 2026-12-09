@@ -270,7 +270,7 @@ def test_creation_sets_fixed_prompts_and_logs_the_prompt_sent(tmp_path, monkeypa
     key = "unused-openrouter-key"
     monkeypatch.setattr("terrarium.server.simulate", dormant)
     with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
-        assert client.post("/api/runs", json={"width": 31}).status_code == 422
+        assert client.post("/api/runs", json={"width": 0}).status_code == 422
         assert client.post("/api/runs", json={"height": 257}).status_code == 422
         start = client.post("/api/runs", json={
             "width": 100, "height": 56, "reasoning": False,

@@ -1,26 +1,25 @@
 from itertools import combinations
 from . import messages
+from .abilities import contact
+from .text import PREVIEW_CHARS
 
 GROUP_ACTIONS = {"share_group", "invite_group", "accept_group", "bridge_post", "post_public"}
 MAX_LINKS = 24
 MAX_INVITES = 48
 
 
-def introduce(run, agents):
+def introduce(run, agents, via):
     for first, second in combinations(sorted(set(agents)), 2):
-        contacts = run["agents"][first]["contacts"]
-        if second not in contacts:
-            contacts.append(second)
-            run["agents"][second]["contacts"].append(first)
+        contact(run, first, second, via)
 
 
 def contacts_for_group(run, group):
     members = run["groups"][group]["members"]
-    introduce(run, members)
+    introduce(run, members, "group")
     for link in run.get("group_links", {}).values():
         if group in link["groups"]:
             other = next(key for key in link["groups"] if key != group)
-            introduce(run, members + run["groups"][other]["members"])
+            introduce(run, members + run["groups"][other]["members"], "link")
 
 
 def shared_groups(run, agent):
@@ -69,14 +68,15 @@ def observe(run, agent):
     groups = run["groups"]
     return {
         "shared_groups": [
-            {"ref": ref, "name": group["name"]} for ref, group in shared_groups(run, agent).items()
+            {"ref": ref, "name": group["name"][:PREVIEW_CHARS]} for ref, group in shared_groups(run, agent).items()
         ],
         "group_invitations": [
-            {"ref": ref, "from_group": groups[invite["source"]]["name"], "to_group": groups[invite["target"]]["name"]}
+            {"ref": ref, "from_group": groups[invite["source"]]["name"][:PREVIEW_CHARS],
+             "to_group": groups[invite["target"]]["name"][:PREVIEW_CHARS]}
             for ref, invite in group_invites(run, agent).items()
         ],
         "group_links": [
-            {"ref": ref, "groups": [groups[key]["name"] for key in link["groups"]], "posts": link["posts"][-3:]}
+            {"ref": ref, "groups": [groups[key]["name"][:PREVIEW_CHARS] for key in link["groups"]], "posts": link["posts"][-3:]}
             for ref, link in linked_groups(run, agent).items()
         ],
         "public_board": (
@@ -126,10 +126,10 @@ def apply(run, agent, action, ref):
         invite = run["group_invites"].pop(action["invitation"])
         groups = [invite["source"], invite["target"]]
         run.setdefault("group_links", {})[ref] = {"groups": groups, "posts": []}
-        introduce(run, run["groups"][groups[0]]["members"] + run["groups"][groups[1]]["members"])
+        introduce(run, run["groups"][groups[0]]["members"] + run["groups"][groups[1]]["members"], "link")
         if invite.get("by"):
             messages.receipt(run, invite["by"], "Your group-link invitation was accepted.")
         event.update(groups=groups, link=ref)
     else:
-        return messages.publish(run, agent, kind, ref, action["text"].strip(), link=action.get("link"))
+        return messages.publish(run, agent, kind, ref, action["text"], link=action.get("link"))
     return event

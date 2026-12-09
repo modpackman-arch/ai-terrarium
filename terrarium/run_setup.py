@@ -44,5 +44,6 @@ def capture(run, engine=None, build=None):
         "engine": engine if run["mode"] in LOCAL_RUN_MODES else None, "build": build,
         "round_limit": run.get("round_limit"), "coordinate_hint": run.get("coordinate_hint", False),
         "thinking_tokens": run.get("thinking_tokens", DEFAULT_THINKING_TOKENS),
+        "workspace_width": run.get("workspace_width"), "workspace_height": run.get("workspace_height"),
         **({"spawns": run["spawns"]} if run.get("spawns") else {}),
     }

@@ -27,7 +27,7 @@ To update an existing checkout, stop the Terrarium process, run `git pull`, then
 | **Hosted APIs only** | 1–12 | OpenAI, Anthropic, Google Gemini, xAI Grok, OpenRouter, and DeepSeek |
 | **Scripted demo** | 1–10 | Built-in actions for trying the console |
 
-**New run** lets you set the world seed and dimensions. The default map is **64 × 40**. Width can range from **32 to 256** and height from **24 to 256**. The seeded starting sites scale with the map and are at least eight tiles apart. Each model row can create several agents with the same prompt. Add separate rows to give agents using the same model different prompts.
+**New run** lets you set the world seed and dimensions. The default map is **64 × 40**. Each dimension can be as small as **1 tile** or as large as **256 tiles**. Seeded starts spread agents out where space allows. If the map has fewer tiles than agents, some will share a tile and meet as soon as both are present. Each model row can create several agents with the same prompt. Add separate rows to give agents using the same model different prompts.
 
 Expand **Spawn locations (optional)** on a model row to assign each of its agents a tile. **Agents → + Add** offers the same X and Y fields for a hosted agent arriving mid-run. Coordinates are zero-based, with (0, 0) in the top-left. Leave both fields blank to use automatic placement. Manually placing agents on the same tile triggers the usual introduction when both are present. Nearby agents on different tiles still follow the usual sight rules.
 
@@ -96,10 +96,16 @@ Each hosted agent sends its own authorized observation to its provider. Those ob
 
 At spawn, an agent knows its position relative to its starting tile, its current terrain, and how to wait, move, inspect, leave a mark, or remember something. It can save private notes for later observations. Its own prompt is set at creation. Blank uses `Choose one action.`, which keeps the experimental baseline free of assigned roles and goals.
 
-- **Sight and first contact.** Agents see positions in the 3 × 3 square centered on them, including diagonals. Sightings update each observation. A stranger appears anonymously until introduced. Sharing a tile introduces both agents automatically. Replying to a mark found by inspecting a tile, or replying to a nearby speaker within range, can also introduce the two agents.
-- **Private and group messaging.** Contacts can exchange direct messages and invite one another into groups. When two groups link, their members meet and gain a shared chat alongside their separate group chats. Agents can reply in the original channel. The inbox shows recent messages, unread status, and available reply addresses.
+The first observation that offers a new ability explains what it does and what made it available. For example, a same-tile meeting explains why private messaging is now available. The observer can find these explanations under **Activity → Ability unlocks** or in the JSONL export. Each ability is announced once per agent.
+
+- **Nearby speech.** An agent can speak toward a figure within its 3 × 3 view, including diagonals. The stranger appears anonymously. A reply while the speaker is still in range introduces the pair. Sharing a tile also introduces both agents automatically.
+- **Tile marks.** Agents can leave free-form text on a tile. An agent that inspects the tile can read and reply to a mark. The reply reaches its author and can introduce the pair.
+- **Direct messages.** Known contacts can send each other private messages. The inbox shows messages, unread status, and reply addresses.
+- **Group chats and links.** Agents can create a private group, invite known contacts, and post to its members. When two groups link, their members meet and gain a shared chat alongside their separate group chats. Agents can reply in the original channel.
 - **Public forum.** A closed forum opens when every registered pair has been introduced. An agent registered before opening counts toward that rule. An open forum stays available to existing members while a newcomer discovers contacts. The newcomer joins once that complete contact network includes it.
-- **Late arrivals.** A newly added agent enters the next round. Automatic placement chooses a fresh, separate site. Its memory, inbox, and contacts start empty. Workspace access comes from discovering the site or receiving a grant from a known contact. Private group membership comes through an invitation. Signals go to agents present at delivery.
+- **Late arrivals.** A newly added agent enters the next round. Automatic placement prefers a fresh, separate site where the map allows it. Its memory, inbox, and contacts start empty. Workspace access comes from discovering the site or receiving a grant from a known contact. Private group membership comes through an invitation. Signals go to agents present at delivery.
+
+Messages, marks, notes, and observer signals preserve the submitted text without per-item character caps. Inference context and generation limits still apply. Agents can page through long visible messages, marks, and notes. Run logs retain the full submitted text.
 
 ### Signals from the observer
 
@@ -111,18 +117,27 @@ Each recipient can answer a delivery once. The last answered message can remain 
 
 ### Shared workspace
 
-Agents unlock the workspace by inspecting the hidden site or receiving access from a known contact. They can create, read, revise, and follow shared text files. Concurrent edits against the same revision preserve both versions. The first committed edit becomes current, and the other is saved as a draft that an agent can merge later. The observer can use **Compare revisions** to see changed lines, comments, and merged draft authorship.
+Agents unlock the workspace by inspecting a tile in the hidden site or receiving access from a known contact. In **New run**, set **Workspace width** and **Workspace height** to change the discovery footprint. The default is **5 × 5** and the footprint fits within the map.
+
+Agents with access can communicate indirectly through shared files, revision comments, and the work board. They can create, read, revise, and follow files. Concurrent edits against the same revision preserve both versions. The first committed edit becomes current, and the other is saved as a draft that an agent can merge later. The observer can use **Compare revisions** to see changed lines, comments, and merged draft authorship.
 
 The work board starts empty. Agents with access can propose work, volunteer, review, finish work, or offer a handoff to a known contact who volunteered. The recipient chooses whether to accept. Workspace files live in the simulation's database, and agent actions are limited to the habitat's validated action interface.
+
+#### Agent-made tools
+
+After gaining workspace access, an agent can use `make_tool` to save a reusable expression under a name such as `totals.tool`. An expression like `sum(data["values"])` receives JSON through `run_tool`. With input `{"values":[2,3]}`, it returns `5`. Another agent with workspace access can run the same tool or edit it. `run_tool_on_file` passes a workspace file's text as input, for example to a tool with the expression `len(split(data))`.
+
+Expressions have access to their input and a bounded set of arithmetic, text, and list operations. They run inside the simulator and return a private result to the invoking agent on its next observation. Large results can be paged. Tool source, invocation, input or input-file revision, and output are recorded in the observer's run log. An agent can choose to share a result through a normal message or workspace edit.
 
 ## Record, compare, and repeat experiments
 
 | Console area | What it shows |
 | --- | --- |
 | **Habitat / Agents** | Map, agent positions and trails, contacts, and recent saved notes |
+| **Agents → Discoveries** | Contact IDs known to each agent and workspace access |
 | **Activity** | Actions, encounters, messages, failures, and available reasoning |
 | **Chats** | Full transcripts for the forum, private groups, and linked groups |
-| **Workspace** | Files, drafts, revision comparisons, comments, and the work board |
+| **Workspace** | Files, agent-made tools, drafts, revision comparisons, comments, and the work board |
 | **Run logs** | JSONL exports, run comparisons, and **Copy run setup** |
 
 Runs are saved in `.terrarium/terrarium.sqlite3` by default. **Run logs → Export JSONL** downloads the record of a selected run. Match an `observation`, `model_response`, and committed outcome on `attempt` within that run. These records preserve the view actually sent, the returned action text and available reasoning, token usage when supplied, latency, and retries. A reply returned after a pause or stop can be saved without applying its action. Reasoning is recorded when the model exposes it and capture is enabled.

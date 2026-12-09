@@ -1,17 +1,18 @@
+import json
 import random
 import re
 from difflib import unified_diff
 
 from .habitat import HEIGHT, WIDTH, dimensions
-from . import workboard
+from .text import PAGE_NUMBER, page_count, page_text
+from . import workboard, workspace_tools
 
 SITE_RADIUS = 2
 FILE_LIMIT = 12
 NAME_LIMIT = 24
-FILE_SIZE = 2048
-PAGE_SIZE = 160
 HISTORY_PAGE_SIZE = 5
-ACTIONS = {"read_file", "write_file", "append_file", "share_workspace", "read_revision",
+ACTIONS = {"read_file", "write_file", "append_file", "share_workspace", "read_revision", "make_tool",
+           "run_tool", "run_tool_on_file", "read_tool_result",
            "list_revisions", "comment_revision", "merge_draft", "watch_file", "unwatch_file"} | workboard.ACTIONS
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,23}")
 
@@ -19,23 +20,29 @@ FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,23}")
 def site(seed, width=WIDTH, height=HEIGHT):
     rng = random.Random(seed ^ 0x57A9)
     # Keep the discovery area clear of the inner spawn columns on compact maps.
-    max_jitter = width // 8 - SITE_RADIUS - 1
+    max_jitter = max(0, width // 8 - SITE_RADIUS - 1)
     dx = max(-max_jitter, min(max_jitter, rng.randint(-2, 2)))
-    return width // 2 + dx, height // 2 + rng.randint(-2, 2)
+    return width // 2 + dx, max(0, min(height - 1, height // 2 + rng.randint(-2, 2)))
+
+
+def bounds(run):
+    width, height = dimensions(run)
+    x, y = site(run["seed"], width, height)
+    size_x = min(width, run.get("workspace_width") or 2 * SITE_RADIUS + 1)
+    size_y = min(height, run.get("workspace_height") or 2 * SITE_RADIUS + 1)
+    left = min(max(0, x - size_x // 2), width - size_x)
+    top = min(max(0, y - size_y // 2), height - size_y)
+    return left, top, size_x, size_y
 
 
 def discover(run, person):
     if person.get("workspace_found"):
         return False
-    x, y = site(run["seed"], *dimensions(run))
-    if max(abs(person["x"] - x), abs(person["y"] - y)) > SITE_RADIUS:
+    left, top, width, height = bounds(run)
+    if not (left <= person["x"] < left + width and top <= person["y"] < top + height):
         return False
     person["workspace_found"] = True
     return True
-
-
-def page_count(text):
-    return (len(text) + PAGE_SIZE - 1) // PAGE_SIZE
 
 
 def share_targets(run, person):
@@ -88,31 +95,31 @@ def available_actions(run, agent, text_limit):
     if not person.get("workspace_found"):
         return {}
     files = run.get("files", {})
-    actions = {"write_file": {"name": NAME_LIMIT, "text": text_limit}}
+    actions = {"write_file": {"name": NAME_LIMIT, "text": text_limit},
+               "make_tool": {"name": NAME_LIMIT, "text": text_limit}}
+    if person.get("tool_result", {}).get("pages", 0) > 1:
+        actions["read_tool_result"] = {"page": PAGE_NUMBER}
     if targets := share_targets(run, person):
         actions["share_workspace"] = {"to": targets}
     if files:
-        pages = max(page_count(file["text"]) for file in files.values())
-        actions["read_file"] = {"name": sorted(files), "page": [str(page) for page in range(1, pages + 1)]}
-        writable = sorted(name for name, file in files.items() if len(file["text"]) < FILE_SIZE)
-        if writable:
-            actions["append_file"] = {"name": writable, "text": text_limit}
+        if tools := sorted(name for name, file in files.items() if file.get("tool")):
+            actions["run_tool"] = {"name": tools, "text": text_limit}
+            actions["run_tool_on_file"] = {"name": tools, "input_file": sorted(files)}
+        actions["read_file"] = {"name": sorted(files), "page": PAGE_NUMBER}
+        actions["append_file"] = {"name": sorted(files), "text": text_limit}
         watching = person.get("watching", [])
         unwatched = [name for name in files if name not in watching]
         if unwatched:
             actions["watch_file"] = {"name": unwatched}
         if watching:
             actions["unwatch_file"] = {"name": watching}
-        max_history = max((len(file.get("versions", {})) or 1) for file in files.values())
-        actions["list_revisions"] = {"name": list(files), "page": [str(page) for page in
-                                    range(1, (max_history - 1) // HISTORY_PAGE_SIZE + 2)]}
+        actions["list_revisions"] = {"name": list(files), "page": PAGE_NUMBER}
         revisions = visible_versions(run, agent)
         if revisions:
-            max_pages = max(page_count(revision["text"]) for revision in revisions.values())
-            actions["read_revision"] = {"revision": list(revisions), "page": [str(page) for page in range(1, max_pages + 1)]}
+            actions["read_revision"] = {"revision": list(revisions), "page": PAGE_NUMBER}
             actions["comment_revision"] = {"revision": list(revisions), "text": text_limit}
             if drafts := [ref for ref, version in revisions.items() if version["draft"]]:
-                actions["merge_draft"] = {"revision": drafts, "text": FILE_SIZE}
+                actions["merge_draft"] = {"revision": drafts, "text": text_limit}
     actions.update(workboard.actions_for(run, agent, text_limit))
     return actions
 
@@ -120,7 +127,10 @@ def available_actions(run, agent, text_limit):
 def view_for(run, agent, person):
     if not person.get("workspace_found"):
         return None
-    view = {"files": sorted(run.get("files", {}))}
+    files = run.get("files", {})
+    view = {"files": sorted(files), "tool_help": workspace_tools.HELP}
+    if tools := sorted(name for name, file in files.items() if file.get("tool")):
+        view["tools"] = tools
     if shared_by := person.get("workspace_shared_by"):
         view["shared_by"] = shared_by
     if result := person.get("workspace_result"):
@@ -147,9 +157,8 @@ def read(run, agent, person, name, content, page, ref=None):
         error = f"This file has {pages} page(s)."
         person["workspace_result"] = {"name": name, "error": error}
         return {"kind": "invalid", "agent": agent, "file": name, "text": error}
-    offset = (page - 1) * PAGE_SIZE
     person["workspace_result"] = {
-        "name": name, "page": page, "pages": pages, "text": content[offset:offset + PAGE_SIZE],
+        "name": name, "page": page, "pages": pages, "text": page_text(content, page),
     }
     event = {"kind": "read_file", "agent": agent, "file": name, "page": page}
     if ref:
@@ -171,10 +180,16 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
         error = "The folder is full. You can overwrite or append to an existing file."
     elif kind == "append_file" and base is None:
         error = "File unavailable."
-    elif len(content) > FILE_SIZE:
-        error = f"A file can contain up to {FILE_SIZE} characters."
+    elif kind == "make_tool" and not name.endswith(".tool"):
+        error = "Use a .tool file name."
     else:
         error = None
+    is_tool = name.endswith(".tool")
+    if error is None and is_tool:
+        try:
+            workspace_tools.compile_expression(content)
+        except ValueError as exc:
+            error = str(exc)
     if error:
         person["workspace_result"] = {"name": name, "error": error}
         return {"kind": "invalid", "agent": agent, "file": name, "text": error}
@@ -184,12 +199,16 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
     history = file.setdefault("versions", {current: records[current]} if current in records else {})
     history[ref] = {"file": name, "text": content, "writer": agent, "parent": base, "draft": draft,
                     "turn": run["turns"] + 1}
+    if is_tool:
+        history[ref]["tool"] = True
     event = {"kind": "workspace_conflict" if draft else kind, "agent": agent, "file": name,
              "revision": ref, "parent": base, "text": text}
     if draft:
         person["workspace_result"] = {"name": name, "revision": ref, "draft": True}
     else:
         file.update(text=content, writer=agent, revision=ref)
+        if is_tool:
+            file["tool"] = True
         person["workspace_result"] = {"name": name, "saved": True, "revision": ref}
         if draft_ref:
             history[draft_ref].update(draft=False, merged=True)
@@ -199,11 +218,53 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
     return event
 
 
+def invoke_tool(run, agent, person, action, bases):
+    name = action["name"]
+    snapshot_heads = heads(run) if bases is None else bases
+    records = versions(run)
+    revision = snapshot_heads.get(name)
+    program = records.get(revision)
+    event = {"kind": action["action"], "agent": agent, "file": name, "revision": revision}
+    try:
+        if not program or not program.get("tool"):
+            raise ValueError("Tool unavailable.")
+        if action["action"] == "run_tool_on_file":
+            filename = action["input_file"]
+            input_revision = snapshot_heads.get(filename)
+            record = records.get(input_revision)
+            if not record:
+                raise ValueError("Input file unavailable.")
+            raw = json.dumps(record["text"], ensure_ascii=False)
+            event.update(input_file=filename, input_revision=input_revision)
+        else:
+            raw = action["text"]
+            event["input"] = raw
+        result = json.dumps(workspace_tools.run(program["text"], raw), ensure_ascii=False)
+    except ValueError as exc:
+        person["workspace_result"] = {"name": name, "error": str(exc)}
+        return {**event, "kind": "invalid", "text": str(exc)}
+    person["tool_result"] = {"name": name, "revision": revision, "pages": page_count(result), "text": result}
+    show_tool_result(agent, person, 1)
+    return {**event, "text": result}
+
+
+def show_tool_result(agent, person, page):
+    result = person.get("tool_result")
+    if not result or not 1 <= page <= result["pages"]:
+        return {"kind": "invalid", "agent": agent, "text": "Tool result page unavailable."}
+    person["workspace_result"] = {**result, "page": page, "text": page_text(result["text"], page), "tool": True}
+    return {"kind": "read_tool_result", "agent": agent, "page": page}
+
+
 def act(run, agent, person, action, ref, bases=None):
     if not person.get("workspace_found"):
         return {"kind": "invalid", "agent": agent, "text": "Action unavailable."}
 
     kind = action["action"]
+    if kind in {"run_tool", "run_tool_on_file"}:
+        return invoke_tool(run, agent, person, action, bases)
+    if kind == "read_tool_result":
+        return show_tool_result(agent, person, int(action["page"]))
     if kind in workboard.ACTIONS:
         return workboard.apply(run, agent, action, ref)
     if kind == "share_workspace":
@@ -239,7 +300,7 @@ def act(run, agent, person, action, ref, bases=None):
             return read(run, agent, person, name, record["text"], int(action["page"]), target)
         if kind == "comment_revision":
             run["files"][name].setdefault("versions", {target: record})
-            note = {"from": agent, "text": action["text"].strip(), "turn": run["turns"] + 1}
+            note = {"from": agent, "text": action["text"], "turn": run["turns"] + 1}
             record.setdefault("comments", []).append(note)
             return {"kind": kind, "agent": agent, "file": name, "revision": target, "text": note["text"]}
         if not record["draft"] and (bases is None or bases.get(name) == heads(run).get(name)):
@@ -276,10 +337,13 @@ def revision_comparison(run, name, before, after):
 
 def observer_view(run):
     x, y = site(run["seed"], *dimensions(run))
+    left, top, width, height = bounds(run)
     return {
         "x": x, "y": y, "radius": SITE_RADIUS,
+        "bounds": {"left": left, "top": top, "width": width, "height": height},
         "discovered": [key for key, person in run["agents"].items() if person.get("workspace_found")],
         "files": [{"name": name, "text": file["text"], "writer": file["writer"],
+                   "tool": file.get("tool", False),
                    "revision": file.get("revision"),
                    "revisions": len(file.get("versions", {})),
                    "comments": sum(len(version.get("comments", [])) for version in file.get("versions", {}).values()),

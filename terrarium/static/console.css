@@ -82,6 +82,12 @@ canvas { width: 100%; height: 100%; position: absolute; inset: 0; }
 .feed-head time { margin-left: auto; font: 10px var(--mono); }
 .feed-item p { color: #cbdad9; font-size: 12px; line-height: 1.42; overflow-wrap: anywhere; white-space: pre-wrap; }
 .feed-item.intervention strong { color: var(--amber); }
+.feed-item.ability-unlock { border-left: 2px solid var(--accent); padding-left: 9px; }
+.ability-unlock .feed-head strong, .unlocked-abilities dt { color: var(--accent); }
+.unlocked-abilities dt { font-size: 12px; font-weight: 700; margin-top: 4px; }
+.unlocked-abilities dt:first-letter { text-transform: uppercase; }
+.unlocked-abilities dd { margin: 2px 0 8px; }
+.unlocked-abilities .ability-reason { color: var(--soft); }
 .feed-item details { color: var(--accent); font-size: 11px; padding-top: 2px; }
 .feed-item summary { cursor: pointer; }
 .feed-item details p { padding: 6px 9px; margin-top: 4px; background: #0f191f; border-radius: 6px; max-height: 230px; overflow: auto; }

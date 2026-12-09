@@ -1,3 +1,5 @@
+from .abilities import contact
+
 MAX_INBOX = 32
 MESSAGE_ACTIONS = {"direct", "say_nearby", "group_post", "bridge_post", "post_public", "reply_message"}
 
@@ -110,12 +112,9 @@ def respond(run, agent, action, ref, nearby):
         if not any(source in targets for targets in nearby.values()):
             return {"kind": "invalid", "agent": agent, "text": "The speaker is out of range."}
         targets = (source,)
-        new_contact = source not in run["agents"][agent]["contacts"]
-        if new_contact:
-            run["agents"][agent]["contacts"].append(source)
-            run["agents"][source]["contacts"].append(agent)
+        new_contact = contact(run, agent, source, "speech")
     item["answered"] = True
-    result = publish(run, agent, kind, ref, action["text"].strip(), to=source,
+    result = publish(run, agent, kind, ref, action["text"], to=source,
                      group=item.get("group"), link=item.get("link"), nearby=targets, reply_to=item["ref"])
     if new_contact:
         result.update(to=source, contact=True)

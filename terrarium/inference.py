@@ -3,6 +3,7 @@ import json
 import httpx
 
 from .world import DEFAULT_THINKING_TOKENS, SYSTEM_PROMPT
+from .text import PAGE_NUMBER, PAGE_PATTERN
 
 HOSTED_MODELS = {
     "openai": "gpt-5-mini",
@@ -26,6 +27,10 @@ def remove_reference(view, action, field, ref):
         if not refs:
             del view["actions"][action]
             view.get("action_help", {}).pop(action, None)
+            if notices := view.get("new_abilities"):
+                notices.pop(action, None)
+                if not notices:
+                    view.pop("new_abilities", None)
 
 
 def shorten_workspace(view):
@@ -38,12 +43,20 @@ def shorten_workspace(view):
                 for action in list(view["actions"]):
                     remove_reference(view, action, field, removed["ref"])
             return True
-    result = folder.get("result", {})
-    if result.get("text"):
-        result["text"] = result["text"][:-32]
-        result["truncated"] = True
-        return True
     return False
+
+
+def shorten_text(view):
+    entries = [item for key in ("messages", "signals", "memory") for item in view.get(key, []) if isinstance(item, dict)]
+    entries.extend(item.get("context", {}) for item in view.get("signals", []))
+    candidates = [(entry, key) for entry in entries for key in ("text", "earlier", "your_reply")
+                  if len(entry.get(key, "")) > 32]
+    if not candidates:
+        return False
+    entry, key = max(candidates, key=lambda item: len(item[0][item[1]].encode()))
+    entry[key] = entry[key][:len(entry[key]) // 2]
+    entry["truncated"] = True
+    return True
 
 
 def model_view(view, system_prompt=SYSTEM_PROMPT):
@@ -64,8 +77,18 @@ def model_view(view, system_prompt=SYSTEM_PROMPT):
                     remove_reference(view, "reply_message", "reply_to", removed["ref"])
                 break
         else:
-            if not shorten_workspace(view):
+            if not shorten_text(view) and not shorten_workspace(view):
                 break
+    if refs := view["actions"].get("read_text", {}).get("ref"):
+        entries = [item for key in ("memory", "marks", "messages", "signals", "public_board")
+                   for item in view.get(key, []) if isinstance(item, dict)]
+        entries.extend(post for link in view.get("group_links", []) for post in link["posts"])
+        shown = {item.get("ref") or item.get("text_ref") for item in entries}
+        for ref in list(refs):
+            if ref not in shown:
+                remove_reference(view, "read_text", "ref", ref)
+        if view.get("text_page", {}).get("ref") not in shown:
+            view.pop("text_page", None)
     return view
 
 
@@ -77,6 +100,8 @@ def action_schema(options):
             properties[key] = {"type": "string"}
             if isinstance(rules, list):
                 properties[key]["enum"] = rules
+            elif rules == PAGE_NUMBER:
+                properties[key]["pattern"] = PAGE_PATTERN
             else:
                 properties[key]["minLength"] = 1
                 if isinstance(rules, int):

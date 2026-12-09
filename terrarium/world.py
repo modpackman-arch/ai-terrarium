@@ -1,10 +1,13 @@
 import math
 import random
 import secrets
+from collections import Counter
 from itertools import combinations
 
 from . import messages, social, workspace
+from .abilities import contact
 from .habitat import HEIGHT, WIDTH, dimensions
+from .text import FREE_TEXT, PAGE_NUMBER, PREVIEW_CHARS, page_count, page_text, preview, valid_page
 
 DEFAULT_SEED = 41
 VISION_RADIUS = 1
@@ -20,6 +23,7 @@ ACTION_HELP = {
     "direct": "Send a private message to a contact.",
     "say_nearby": "Speak toward someone nearby.",
     "reply_message": "Reply to a received message in its original channel.",
+    "read_text": "Read a page of a long message, signal, or mark using its reference.",
     "create_group": "Create a private group with the chosen name.",
     "group_post": "Send a message to your group.",
     "leave_group": "Leave a group you belong to.",
@@ -33,6 +37,10 @@ ACTION_HELP = {
     "answer_signal": "Reply to the received signal.",
     "share_workspace": "Give a contact access to the workspace.",
     "write_file": "Create or replace a shared text file.",
+    "make_tool": "Save a workspace expression as a reusable .tool file.",
+    "run_tool": "Run a saved tool with JSON input supplied as text.",
+    "run_tool_on_file": "Run a saved tool with a shared file's text as input.",
+    "read_tool_result": "Read another page of the latest tool result.",
     "read_file": "Read one page of a shared text file.",
     "append_file": "Add text to an existing shared file.",
     "read_revision": "Read a page of a saved revision or draft.",
@@ -52,11 +60,7 @@ ACTION_HELP = {
 }
 DIRECTIONS = {"north": (0, -1), "east": (1, 0), "south": (0, 1), "west": (-1, 0)}
 MAX_NOTES = 24
-MAX_FIELD = 240
-MARK_PREVIEW_CHARS = 512
 MARK_ACTIONS = {"mark", "answer_mark"}
-FREE_TEXT = "any nonblank text"
-MAX_SIGNAL = 500
 MAX_LOCAL_AGENTS = 10
 MAX_AGENTS = len(SITES)
 LOCAL_RUN_MODES = {"model", "mixed"}
@@ -93,7 +97,16 @@ def new_agent(x, y, joined=1, provider=None, budget=0, model=None):
 
 
 def spawn_sites(width, height):
-    return [(round(x * width / WIDTH), round(y * height / HEIGHT)) for x, y in SITES]
+    return [(min(width - 1, round(x * width / WIDTH)), min(height - 1, round(y * height / HEIGHT))) for x, y in SITES]
+
+
+def spaced_spawn(width, height, positions):
+    occupied = Counter(positions)
+    cells = ((x, y) for y in range(height) for x in range(width))
+    return max(cells, key=lambda cell: (
+        -occupied[cell],
+        min((abs(cell[0] - x) + abs(cell[1] - y) for x, y in occupied), default=0),
+    ))
 
 
 def validate_spawn(spawn, width, height):
@@ -108,10 +121,12 @@ def automatic_guest_spawn(run):
     origins = {tuple(agent["origin"]) for agent in run["agents"].values()}
 
     def clearance(site):
-        return min(abs(x - site[0]) + abs(y - site[1]) for x, y in used)
+        return min((abs(x - site[0]) + abs(y - site[1]) for x, y in used), default=WIDTH + HEIGHT)
 
     sites = [site for site in spawn_sites(*dimensions(run)) if site not in origins | marked and clearance(site) >= 8]
-    return max(sites, key=clearance, default=None)
+    if sites:
+        return max(sites, key=clearance)
+    return spaced_spawn(*dimensions(run), [(agent["x"], agent["y"]) for agent in run["agents"].values()])
 
 
 def add_agent(run, provider, budget, model=None, *, spawn=None):
@@ -131,7 +146,7 @@ def add_agent(run, provider, budget, model=None, *, spawn=None):
 
 def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2, *,
                width=WIDTH, height=HEIGHT, spawns=(), round_limit=None, coordinate_hint=True,
-               thinking_tokens=DEFAULT_THINKING_TOKENS):
+               thinking_tokens=DEFAULT_THINKING_TOKENS, workspace_width=None, workspace_height=None):
     sites = spawn_sites(width, height)
     random.Random(seed).shuffle(sites)
     if spawns and len(spawns) != count:
@@ -140,16 +155,22 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
     for spawn in manual:
         validate_spawn(spawn, width, height)
     if manual:
-        # Each manual tile can be within sight of at most one seeded site, even on the smallest map.
-        sites = [(x, y) for x, y in sites
-                 if all(max(abs(x - a), abs(y - b)) > VISION_RADIUS for a, b in manual)]
+        sites = [(x, y) for x, y in sites if all(max(abs(x - a), abs(y - b)) > VISION_RADIUS for a, b in manual)]
         sites.sort(key=lambda site: any(abs(site[0] - x) + abs(site[1] - y) < 8 for x, y in manual))
-    automatic = iter(sites)
-    starts = spawns or [None] * min(count, len(sites))
-    agents = {f"{i:02}": new_agent(*(next(automatic) if spawn is None else spawn))
-              for i, spawn in enumerate(starts, 1)}
+    automatic = iter(dict.fromkeys(sites))
+    starts = spawns or [None] * count
+    occupied = [tuple(spawn) for spawn in manual]
+    agents = {}
+    for i, spawn in enumerate(starts, 1):
+        if spawn is None:
+            spawn = next(automatic, None)
+            if spawn is None:
+                spawn = spaced_spawn(width, height, occupied)
+            occupied.append(spawn)
+        agents[f"{i:02}"] = new_agent(*spawn)
     run = {
         "seed": seed, "width": width, "height": height, "vision_radius": VISION_RADIUS,
+        "workspace_width": workspace_width, "workspace_height": workspace_height,
         "mode": mode, "parallel": parallel, "local_slots": local_slots,
         "round_limit": round_limit, "coordinate_hint": coordinate_hint, "thinking_tokens": thinking_tokens,
         "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
@@ -212,20 +233,20 @@ def choices(run, agent):
     marks = [ref for ref, _ in mark_at(run, agent)]
     groups = membership(run, agent)
     invites = invite_list(run, agent)
-    options = {"wait": {}, "inspect": {}, "move": {"direction": steps}, "mark": {"text": FREE_TEXT},
-               "remember": {"text": MAX_FIELD}}
+    options = {"wait": {}, "inspect": {}, **({"move": {"direction": steps}} if steps else {}),
+               "mark": {"text": FREE_TEXT}, "remember": {"text": FREE_TEXT}}
     if marks:
         options["answer_mark"] = {"to": marks, "text": FREE_TEXT}
     if contacts:
-        options["direct"] = {"to": contacts, "text": MAX_FIELD}
+        options["direct"] = {"to": contacts, "text": FREE_TEXT}
         if sum(len(g["members"]) for g in run["groups"].values()) < 120 and len(run["groups"]) < 24:
-            options["create_group"] = {"text": 48}
+            options["create_group"] = {"text": FREE_TEXT}
     if nearby := nearby_destinations(run, agent):
-        options["say_nearby"] = {"direction": list(nearby), "text": MAX_FIELD}
+        options["say_nearby"] = {"direction": list(nearby), "text": FREE_TEXT}
     if replies := [item["ref"] for item in messages.visible(run, agent) if item.get("ref") and item["from"] != agent]:
-        options["reply_message"] = {"reply_to": replies, "text": MAX_FIELD}
+        options["reply_message"] = {"reply_to": replies, "text": FREE_TEXT}
     if groups:
-        options["group_post"] = {"group": groups, "text": MAX_FIELD}
+        options["group_post"] = {"group": groups, "text": FREE_TEXT}
         options["leave_group"] = {"group": groups}
         if contacts:
             options["invite"] = {"group": groups, "to": contacts}
@@ -233,15 +254,17 @@ def choices(run, agent):
         options["join_group"] = {"group": invites}
     signals = [signal["ref"] for signal in visible_signals(person) if not signal.get("replies")]
     if signals:
-        options["answer_signal"] = {"to": signals, "text": MAX_FIELD}
-    options.update(social.actions_for(run, agent, groups, MAX_FIELD))
-    options.update(workspace.available_actions(run, agent, MAX_FIELD))
+        options["answer_signal"] = {"to": signals, "text": FREE_TEXT}
+    if texts := text_sources(run, agent):
+        options["read_text"] = {"ref": list(texts), "page": PAGE_NUMBER}
+    options.update(social.actions_for(run, agent, groups, FREE_TEXT))
+    options.update(workspace.available_actions(run, agent, FREE_TEXT))
     return options
 
 
 def group_view(run, agent):
     return [
-        {"ref": ref, "name": group["name"], "joined": agent in group["members"]}
+        {"ref": ref, "name": group["name"][:PREVIEW_CHARS], "joined": agent in group["members"]}
         for ref, group in run["groups"].items() if agent in group["members"] or agent in group["invited"]
     ]
 
@@ -262,18 +285,36 @@ def signal_view(person, signal):
     previous = next((item for item in reversed(thread) if item["ref"] == signal.get("previous")), None)
     if previous:
         view["thread"] = thread[0]["ref"]
-        context = {"earlier": previous["text"]}
+        context = {"earlier": previous["text"][:PREVIEW_CHARS]}
         if previous.get("replies"):
-            context["your_reply"] = previous["replies"][-1]["text"]
+            context["your_reply"] = previous["replies"][-1]["text"][:PREVIEW_CHARS]
         view["context"] = context
     return view
 
 
-def mark_preview(item):
-    text = item["text"]
-    if len(text) <= MARK_PREVIEW_CHARS:
-        return item
-    return {**item, "text": text[:MARK_PREVIEW_CHARS], "truncated": True}
+def observed_notes(person):
+    notes = person["notes"][-6:]
+    written = person.get("notes_written", len(person["notes"]))
+    return enumerate(notes, written - len(notes) + 1)
+
+
+def text_sources(run, agent):
+    person = run["agents"][agent]
+    public_and_linked = social.observe(run, agent)
+    entries = [*messages.visible(run, agent), *visible_signals(person)]
+    entries.extend({"ref": ref, "text": mark["text"]} for ref, mark in mark_at(run, agent))
+    entries.extend(public_and_linked["public_board"])
+    for link in public_and_linked["group_links"]:
+        entries.extend(link["posts"])
+    sources = {}
+    for item in entries:
+        ref = item.get("ref") or item.get("text_ref")
+        if ref and len(item["text"]) > PREVIEW_CHARS:
+            sources[ref] = item["text"]
+    for index, text in observed_notes(person):
+        if len(text) > PREVIEW_CHARS:
+            sources[f"note:{index}"] = text
+    return sources
 
 
 def local_sight(run, agent):
@@ -314,10 +355,10 @@ def observe(run, agent, options):
     origin_x, origin_y = person["origin"]
     x, y = person["x"], person["y"]
     inbox = [messages.agent_view(run, agent, item) for item in messages.visible(run, agent)]
-    inbox = [mark_preview(item) if item.get("via") == "mark" else item for item in inbox]
+    inbox = [preview(item) for item in inbox]
     # Signal records are stored separately, so other activity cannot crowd out a
     # message before an agent's next observation.
-    signals = [signal_view(person, signal) for signal in visible_signals(person)]
+    signals = [preview(signal_view(person, signal)) for signal in visible_signals(person)]
     view = {
         "location": [x - origin_x, y - origin_y],
         "terrain": ground(run["seed"], x, y) if [x, y] != person["origin"] else "meadow",
@@ -326,16 +367,24 @@ def observe(run, agent, options):
     }
     if run.get("coordinate_hint"):
         view["location_reference"] = "relative to your starting tile"
-    marks = [mark_preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
+    marks = [preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
         ("nearby_agents", nearby_agents(run, agent)), ("marks", marks),
-        ("memory", person["notes"][-6:]), ("messages", inbox), ("receipts", person.get("receipts", [])),
+        ("memory", [preview({"ref": f"note:{index}", "text": text}) if len(text) > PREVIEW_CHARS else text
+                    for index, text in observed_notes(person)]), ("messages", inbox),
+        ("receipts", [text[:PREVIEW_CHARS] for text in person.get("receipts", [])]),
         ("groups", group_view(run, agent)), ("signals", signals),
     ):
         if value:
             view[key] = value
+    if (page := person.get("text_page")) and page["ref"] in options.get("read_text", {}).get("ref", []):
+        view["text_page"] = page
     for key, entries in social.observe(run, agent).items():
         if entries or key == "public_board" and "post_public" in options:
+            if key == "public_board":
+                entries = [preview(item) for item in entries]
+            elif key == "group_links":
+                entries = [{**item, "posts": [preview(post) for post in item["posts"]]} for item in entries]
             view[key] = entries
     if folder := workspace.view_for(run, agent, person):
         view["folder"] = folder
@@ -380,19 +429,11 @@ def add_mark(run, agent, text, ref):
     person["sight"] = (person["sight"] + [ref])[-6:]
 
 
-def contact(run, first, second):
-    if second not in run["agents"][first]["contacts"]:
-        run["agents"][first]["contacts"].append(second)
-        run["agents"][second]["contacts"].append(first)
-        return True
-    return False
-
-
 def tile_encounters(run):
     encounters = []
     for first, second in combinations(round_agents(run), 2):
         a, b = run["agents"][first], run["agents"][second]
-        if (a["x"], a["y"]) != (b["x"], b["y"]) or not contact(run, first, second):
+        if (a["x"], a["y"]) != (b["x"], b["y"]) or not contact(run, first, second, "tile"):
             continue
         for agent, other in ((first, second), (second, first)):
             add_inbox(run, agent, {"via": "encounter", "agent": other, "text": "You met this agent on the same tile."})
@@ -419,6 +460,8 @@ def action_error(options, action):
             return "Text outside allowed length."
         if rules == FREE_TEXT and not value.strip():
             return "Text cannot be blank."
+        if rules == PAGE_NUMBER and not valid_page(value):
+            return "Enter a positive page number."
     return None
 
 
@@ -429,16 +472,21 @@ def apply(run, agent, action, ref, *, nearby=None, file_bases=None):
         return social.apply(run, agent, action, ref)
     if kind in workspace.ACTIONS:
         return workspace.act(run, agent, person, action, ref, file_bases)
+    if kind == "read_text":
+        target, page = action["ref"], int(action["page"])
+        text = text_sources(run, agent).get(target)
+        if text is None or page > page_count(text):
+            return {"kind": "invalid", "agent": agent, "text": "Text or page unavailable."}
+        person["text_page"] = {"ref": target, "page": page, "pages": page_count(text), "text": page_text(text, page)}
+        return {"kind": kind, "agent": agent, "ref": target, "page": page}
     if kind in ("say_nearby", "reply_message"):
         if nearby is None:
             nearby = nearby_destinations(run, agent)
         if kind == "reply_message":
             return messages.respond(run, agent, action, ref, nearby)
-        return messages.publish(run, agent, kind, ref, action["text"].strip(),
+        return messages.publish(run, agent, kind, ref, action["text"],
                                 nearby=nearby.get(action["direction"], ()))
     text = action.get("text", "")
-    if kind not in MARK_ACTIONS:
-        text = text.strip()
     event = {"kind": kind, "agent": agent}
     if text:
         event["text"] = text
@@ -464,11 +512,13 @@ def apply(run, agent, action, ref, *, nearby=None, file_bases=None):
             other = run["marks"][action["to"]]["author"]
             event["to"] = other
             if agent != other:
-                event["contact"] = contact(run, agent, other)
-                add_inbox(run, other, {"from": agent, "text": text, "via": "mark"})
-                add_inbox(run, agent, {"from": other, "text": run["marks"][action["to"]]["text"], "via": "mark"})
+                event["contact"] = contact(run, agent, other, "mark")
+                add_inbox(run, other, {"from": agent, "text": text, "via": "mark", "text_ref": ref})
+                add_inbox(run, agent, {"from": other, "text": run["marks"][action["to"]]["text"], "via": "mark",
+                                       "text_ref": action["to"]})
                 messages.receipt(run, agent, "Mark reply delivered.")
     elif kind == "remember":
+        person["notes_written"] = person.get("notes_written", len(person["notes"])) + 1
         person["notes"].append(text)
         del person["notes"][:-MAX_NOTES]
     elif kind == "direct":

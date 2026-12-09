@@ -60,7 +60,7 @@ def apply(run, agent, action, ref):
     kind = action["action"]
     tasks = run.setdefault("workboard", {})
     if kind == "propose_work":
-        text = action["text"].strip()
+        text = action["text"]
         tasks[ref] = {"text": text, "author": agent, "lead": None, "volunteers": [], "state": "open"}
         return {"kind": kind, "agent": agent, "task": ref, "text": text}
     key = action["task"]
@@ -71,10 +71,10 @@ def apply(run, agent, action, ref):
         if task["lead"] is None:
             task.update(lead=agent, state="active")
     elif kind == "request_review":
-        event["text"] = task["request"] = action["text"].strip()
+        event["text"] = task["request"] = action["text"]
         task["state"] = "review"
     elif kind == "review_work":
-        event["text"] = action["text"].strip()
+        event["text"] = action["text"]
         task.setdefault("reviews", []).append({"from": agent, "text": event["text"]})
     elif kind == "offer_handoff":
         other = action["to"]

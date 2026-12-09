@@ -4,13 +4,16 @@ const background = document.createElement("canvas");
 const palette = ["#9ef2d1", "#f1cd91", "#9dcff9", "#e0aef4", "#f9989b", "#d1e993", "#ffa989", "#aeb5fb", "#9de8ee", "#faafd8", "#eddfba", "#78deaf"];
 const workActions = ["propose_work", "volunteer", "request_review", "review_work", "offer_handoff", "accept_handoff", "decline_handoff", "finish_work"];
 const workspaceActions = new Set(["read_file", "write_file", "append_file", "share_workspace", "read_revision", "list_revisions",
-  "comment_revision", "merge_draft", "workspace_conflict", "watch_file", "unwatch_file", ...workActions]);
+  "comment_revision", "merge_draft", "workspace_conflict", "watch_file", "unwatch_file",
+  "make_tool", "run_tool", "run_tool_on_file", "read_tool_result", ...workActions]);
 const socialActions = new Set(["meet", "share_group", "invite_group", "accept_group", "bridge_post", "post_public"]);
 const communication = new Set(["signal", "answer_signal", "mark", "answer_mark", "direct", "say_nearby", "create_group", "group_post", "invite", "join_group", "leave_group"]);
 const actionNames = {
   share_group: "Shared a group", invite_group: "Invited another group", accept_group: "Linked two groups",
   bridge_post: "Linked group message", post_public: "Public forum post",
   read_file: "Read a file", write_file: "Saved a file", append_file: "Appended to a file",
+  read_text: "Read a text page", make_tool: "Made a tool", run_tool: "Ran a tool", run_tool_on_file: "Ran a tool on a file",
+  read_tool_result: "Read a tool result",
   say_nearby: "Spoke nearby", workspace_conflict: "Saved a conflicting edit as a draft",
   read_revision: "Read a revision", comment_revision: "Commented on a revision", merge_draft: "Merged a draft",
   list_revisions: "Browsed revision history",
@@ -22,6 +25,10 @@ const actionNames = {
   reasoning_attempt: "Thinking pass", group_post: "Group message", create_group: "Created a group", invite: "Invited to a group",
   join_group: "Joined a group", leave_group: "Left a group", offline: "Offline", invalid: "Invalid action"
 };
+const abilityLabels = {
+  direct: "Private messages", say_nearby: "Nearby speech", answer_mark: "Reply to a mark",
+  answer_signal: "Reply to a signal", bridge_post: "Post to a linked chat", post_public: "Post to the public forum",
+};
 let state = {width: 64, height: 40, seed: 41, status: "ready", agents: [], marks: [], groups: []};
 let events = [];
 let cursor = 0;
@@ -32,6 +39,7 @@ let terrainKey = "";
 let reconnect = null;
 let agentList = "";
 let rosterKey = "";
+let discoveriesKey = "";
 let workspaceKey = "";
 let selectedFile = null;
 let versionKey = "";
@@ -137,13 +145,14 @@ function draw() {
   const dx = w / state.width, dy = h / state.height;
   if (state.workspace) {
     const {x, y, radius} = state.workspace;
-    const side = radius * 2 + 1;
+    const {left, top, width, height} = state.workspace.bounds ||
+      {left: x - radius, top: y - radius, width: 2 * radius + 1, height: 2 * radius + 1};
     ctx.fillStyle = "#edc58e16";
-    ctx.fillRect((x - radius) * dx, (y - radius) * dy, side * dx, side * dy);
+    ctx.fillRect(left * dx, top * dy, width * dx, height * dy);
     ctx.strokeStyle = "#edc58ec4";
     ctx.lineWidth = dpr;
     ctx.setLineDash([4 * dpr, 3 * dpr]);
-    ctx.strokeRect((x - radius) * dx, (y - radius) * dy, side * dx, side * dy);
+    ctx.strokeRect(left * dx, top * dy, width * dx, height * dy);
     ctx.setLineDash([]);
   }
   if (el("trails").checked) {
@@ -236,6 +245,27 @@ function renderRoster() {
   detail.replaceChildren(...elementsDetail);
 }
 
+function renderDiscoveries() {
+  const found = new Set(state.workspace?.discovered || []);
+  const rows = state.agents.map(agent => [agent.id, agent.entered, [...agent.contacts].sort(), found.has(agent.id)]);
+  const key = JSON.stringify(rows);
+  if (key === discoveriesKey) return;
+  discoveriesKey = key;
+  el("agent-discoveries").hidden = !rows.length;
+  el("discovery-list").replaceChildren(...rows.map(([id, entered, contacts, workspace]) => {
+    const row = node("article");
+    row.append(node("strong", "Agent " + id));
+    if (entered === false) row.append(node("p", "Arrives next round"));
+    else {
+      row.append(
+        node("p", contacts.length ? "Met " + contacts.map(contact => "@" + contact).join(", ") : "No contacts yet"),
+        node("small", workspace ? "Workspace discovered or shared" : "Workspace undiscovered"),
+      );
+    }
+    return row;
+  }));
+}
+
 function renderWorkspace() {
   const workspace = state.workspace;
   const key = JSON.stringify([workspace, selectedFile]);
@@ -253,7 +283,7 @@ function renderWorkspace() {
   list.hidden = !files.length;
   const focus = document.activeElement.dataset.file;
   const buttons = files.map(item => {
-    const button = node("button", item.name, "button subtle file-button");
+    const button = node("button", (item.tool ? "Tool · " : "") + item.name, "button subtle file-button");
     button.type = "button";
     button.dataset.file = item.name;
     button.setAttribute("aria-pressed", String(item === file));
@@ -489,6 +519,7 @@ function describe(item) {
     return item.scope === "private" ? "Private signal → Agent " + item.recipients[0] : "Broadcast signal";
   }
   if (item.kind === "answer_signal") return "Agent " + item.agent + " · Signal reply";
+  if (item.kind === "ability_unlocked") return "Agent " + item.agent + " · New " + (item.abilities.length === 1 ? "ability" : "abilities");
   if (item.workspace_found) return "Agent " + item.agent + " · Found the workspace";
   let title = actionNames[item.kind] || item.kind.replaceAll("_", " ");
   if (item.kind === "meet") title = "Met Agent " + item.to + " on the same tile";
@@ -509,6 +540,7 @@ function renderFeed() {
   const items = events.filter(item => {
     if (item.kind === "observation") return false;
     if (mode === "reasoning") return Boolean(item.reasoning);
+    if (mode === "abilities") return item.kind === "ability_unlocked";
     if (item.kind === "model_response") return false;
     if (mode === "comms") return communication.has(item.kind) || socialActions.has(item.kind);
     if (mode === "social") return socialActions.has(item.kind) || Boolean(item.board_change);
@@ -523,6 +555,17 @@ function renderFeed() {
     heading.append(node("strong", describe(item)), node("time", clock.format(item.time * 1000)));
     record.append(heading);
     if (item.text || item.direction) record.append(node("p", item.text || "Moved " + item.direction + "."));
+    if (item.kind === "ability_unlocked") {
+      record.classList.add("ability-unlock");
+      const list = node("dl", undefined, "unlocked-abilities");
+      for (const ability of item.abilities) {
+        const label = abilityLabels[ability.action] || ability.action.replaceAll("_", " ");
+        const explanation = node("dd");
+        explanation.append(node("p", ability.what), node("p", ability.why, "ability-reason"));
+        list.append(node("dt", label), explanation);
+      }
+      record.append(list);
+    }
     if (item.quoted) record.append(node("p", "In reply to “" + item.quoted + "”"));
     const response = responses.get(item.attempt) || item;
     if (response.reasoning) {
@@ -664,6 +707,7 @@ function update(payload) {
       ...arrived.map(agent => new Option("@" + agent.id, agent.id)));
   }
   renderRoster();
+  renderDiscoveries();
   renderWorkspace();
   renderSignalAddressing();
   renderScheduledSignals();
@@ -955,6 +999,8 @@ el("copy-run").onclick = async () => {
     el("seed").value = setup.seed;
     el("map-width").value = setup.width;
     el("map-height").value = setup.height;
+    el("workspace-width").value = setup.workspace_width ?? "";
+    el("workspace-height").value = setup.workspace_height ?? "";
     el("initial").value = Math.min(setup.agents, Number(el("initial").max));
     el("schedule").value = setup.parallel ? "parallel" : "serial";
     el("slots").value = setup.local_slots;
@@ -1122,7 +1168,7 @@ el("recipient-picker").onchange = () => {
   picker.value = "";
 };
 el("trails").onchange = draw;
-el("message").oninput = () => { el("counter").textContent = el("message").value.length + " / 500"; };
+el("message").oninput = () => { el("counter").textContent = el("message").value.length + " characters"; };
 el("run-form").onsubmit = async event => {
   event.preventDefault();
   const button = event.submitter;
@@ -1131,6 +1177,8 @@ el("run-form").onsubmit = async event => {
     const next = await api("/api/runs", {
       mode: el("mode").value, seed: Number(el("seed").value),
       width: Number(el("map-width").value), height: Number(el("map-height").value),
+      workspace_width: el("workspace-width").valueAsNumber || null,
+      workspace_height: el("workspace-height").valueAsNumber || null,
       agents: Number(el("initial").value), reasoning: el("reason").checked,
       round_limit: el("round-limit").value ? el("round-limit").valueAsNumber : null,
       coordinate_hint: el("coordinate-hint").checked, thinking_tokens: el("thinking-tokens").valueAsNumber || 256,

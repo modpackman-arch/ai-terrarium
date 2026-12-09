@@ -340,3 +340,86 @@ def test_experiment_stops_at_the_end_of_the_configured_round(tmp_path, monkeypat
         assert summary["rounds_completed"] == 2
         assert summary["contact_pairs"] == {"known": 0, "possible": 6}
         assert summary["inference"]["thinking_passes"] == 8
+
+
+def test_single_tile_run_with_full_lineup_and_configurable_workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    path = tmp_path / "tiny.sqlite3"
+    with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
+        result = client.post("/api/runs", json={"width": 1, "height": 1, "workspace_width": 2,
+                                               "workspace_height": 7, "agents": 10})
+        assert result.status_code == 200
+        state = result.json()
+        assert len(state["agents"]) == 10
+        assert all(agent["origin"] == [0, 0] and not agent["contacts"] for agent in state["agents"])
+        assert state["workspace"]["bounds"] == {"left": 0, "top": 0, "width": 1, "height": 1}
+        run_id = state["id"]
+        guest = client.post("/api/guests", json={"run_id": run_id, "provider": "openrouter",
+                                               "api_key": "mock-tiny-key"})
+        assert guest.status_code == 200
+        assert guest.json()["agents"][-1]["origin"] == [0, 0]
+        assert not guest.json()["agents"][-1]["entered"]
+        setup = client.get(f"/api/runs/{run_id}/setup").json()["setup"]
+        assert (setup["workspace_width"], setup["workspace_height"]) == (2, 7)
+        store = Storage(path)
+        try:
+            run = store.load()
+            assert "move" not in view(run, "01")["actions"]
+            assert "folder" not in view(run, "01")
+            assert len(tile_encounters(run)) == 45
+            assert "11" not in run["agents"]["01"]["contacts"]
+            assert apply(run, "01", {"action": "inspect"}, "inspect")["workspace_found"]
+        finally:
+            store.close()
+
+
+def test_new_ability_notices_show_explanations_once_and_respect_visibility(tmp_path, monkeypatch):
+    import time
+    from terrarium.workspace import site
+    from terrarium.world import send_signal
+
+    async def wait_action(*args):
+        return '{"action":"wait"}', {}
+
+    monkeypatch.setattr("terrarium.server.select_action", wait_action)
+    path = tmp_path / "abilities.sqlite3"
+    store = Storage(path)
+    try:
+        run = create_run(41, 3, "model", time.time(), parallel=True, spawns=[(0, 0), (0, 0), (10, 10)])
+        store.create(run, {"kind": "started"})
+        asyncio.run(complete_round(store, path))
+        run = store.load()
+        run["agents"]["01"]["x"], run["agents"]["01"]["y"] = site(run["seed"])
+        assert apply(run, "01", {"action": "inspect"}, "inspect")["workspace_found"]
+        assert apply(run, "01", {"action": "share_workspace", "to": "02"}, "share")["kind"] == "share_workspace"
+        assert apply(run, "01", {"action": "make_tool", "name": "total.tool", "text": "sum(data)"}, "tool")["kind"] == "make_tool"
+        send_signal(run, "A short sound.", "signal", "02")
+        store.save(run, {"kind": "fixtures"})
+        asyncio.run(complete_round(store, path))
+        asyncio.run(complete_round(store, path))
+
+        log = store.events(run["id"])
+        observations = {(entry["agent"], entry["round"]): entry["view"]
+                        for entry in log if entry["kind"] == "observation"}
+        first = observations["02", 1]["new_abilities"]
+        assert first["direct"] == {"what": "Send a private message to a contact.",
+                                   "why": "You met a contact on the same tile."}
+        assert "write_file" not in first and "answer_signal" not in first
+        second = observations["02", 2]["new_abilities"]
+        assert second["make_tool"]["why"] == "A contact shared the workspace with you."
+        assert second["run_tool"]["what"] == "Run a saved tool with JSON input supplied as text."
+        assert second["answer_signal"]["why"] == "You received a signal you can reply to."
+        assert observations["01", 2]["new_abilities"]["make_tool"]["why"] == (
+            "You discovered the workspace by inspecting a tile."
+        )
+        assert all("new_abilities" not in observations["03", round_] for round_ in (1, 2, 3))
+        assert "new_abilities" not in observations["02", 3]
+        assert observations["02", 3]["action_help"]["direct"] == first["direct"]["what"]
+        notices = [entry for entry in log if entry["kind"] == "ability_unlocked"]
+        assert len(notices) == 4
+        for notice in notices:
+            actual = observations[notice["agent"], notice["round"]]["new_abilities"]
+            assert {item["action"]: {"what": item["what"], "why": item["why"]}
+                    for item in notice["abilities"]} == actual
+    finally:
+        store.close()

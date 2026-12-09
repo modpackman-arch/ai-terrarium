@@ -64,6 +64,7 @@
             <select id="filter">
               <option value="all">All activity</option><option value="comms">Communication</option>
               <option value="reasoning">Reasoning</option><option value="social">Social activity</option><option value="workspace">Workspace</option>
+              <option value="abilities">Ability unlocks</option>
               <option value="agent">Selected agent</option>
             </select>
           </label>
@@ -83,6 +84,10 @@
         <div class="panel-head"><div><h2>Agents</h2><p id="engine">Local model</p></div><button class="button small secondary" id="new-guest" disabled>+ Add</button></div>
         <div id="roster-list" class="roster-list"><p class="empty">Start a model run or demo to see agents here.</p></div>
         <div id="agent-detail" class="agent-detail" hidden></div>
+        <details class="board-view" id="agent-discoveries" hidden>
+          <summary>Discoveries</summary>
+          <div id="discovery-list" class="compact-list"></div>
+        </details>
       </section>
       <section class="panel signal-console">
         <div class="panel-head"><div><h2>Signals</h2><p>Send an anonymous message into the habitat.</p></div><span aria-hidden="true" class="signal-icon">◌</span></div>
@@ -106,10 +111,10 @@
           </div>
           <p id="signal-followup-target" class="hint" hidden></p>
           <label for="message">Message</label>
-          <textarea id="message" maxlength="500" rows="3" placeholder="Write a signal…" required disabled></textarea>
+          <textarea id="message" rows="3" placeholder="Write a signal…" required disabled></textarea>
           <label for="signal-round">Deliver at round</label>
           <input id="signal-round" type="number" min="2" max="2400" placeholder="Now" disabled>
-          <div class="send-line"><span id="counter">0 / 500</span><button class="button primary" type="submit" id="send" disabled>Send signal <span aria-hidden="true">↗</span></button></div>
+          <div class="send-line"><span id="counter">0 characters</span><button class="button primary" type="submit" id="send" disabled>Send signal <span aria-hidden="true">↗</span></button></div>
         </form>
         <div id="signal-status" role="status" class="signal-feedback"></div>
         <details class="board-view" id="scheduled-signals" open hidden>
@@ -175,8 +180,12 @@
         <div id="initial-field"><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
       </div>
       <div class="dialog-columns">
-        <div><label for="map-width">Map width</label><input id="map-width" type="number" min="32" max="256" value="64" required></div>
-        <div><label for="map-height">Map height</label><input id="map-height" type="number" min="24" max="256" value="40" required></div>
+        <div><label for="map-width">Map width</label><input id="map-width" type="number" min="1" max="256" value="64" required></div>
+        <div><label for="map-height">Map height</label><input id="map-height" type="number" min="1" max="256" value="40" required></div>
+      </div>
+      <div class="dialog-columns">
+        <div><label for="workspace-width">Workspace width</label><input id="workspace-width" type="number" min="1" max="256" placeholder="5 tiles"></div>
+        <div><label for="workspace-height">Workspace height</label><input id="workspace-height" type="number" min="1" max="256" placeholder="5 tiles"></div>
       </div>
       <div class="dialog-columns">
         <div><label for="schedule">Turn scheduling</label><select id="schedule"><option value="parallel">Simultaneous rounds</option><option value="serial">One at a time</option></select></div>
@@ -232,7 +241,7 @@
       <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="1" max="100" value="20" required></div>
       <div id="guest-prompt-field">
         <label for="guest-prompt">System prompt (optional)</label>
-        <textarea id="guest-prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea>
+        <textarea id="guest-prompt" rows="2" placeholder="Choose one action."></textarea>
       </div>
       <fieldset id="guest-spawn" class="spawn-settings">
         <legend>Spawn location (optional)</legend>
@@ -255,7 +264,7 @@
         <label>Agents<input data-local="count" type="number" min="1" max="10" value="1" required></label>
       </div>
       <select aria-label="Models from the local server" data-local="catalog" hidden></select>
-      <label>System prompt (optional)<textarea data-local="prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea></label>
+      <label>System prompt (optional)<textarea data-local="prompt" rows="2" placeholder="Choose one action."></textarea></label>
       <details class="spawn-settings" data-start-spawns>
         <summary>Spawn locations (optional)</summary>
         <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
@@ -281,7 +290,7 @@
         <label>Agents<input data-field="count" type="number" min="1" max="12" value="1" required></label>
         <label>Call cap per agent<input data-field="budget" type="number" min="1" max="100" value="20" required></label>
       </div>
-      <label>System prompt (optional)<textarea data-field="prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea></label>
+      <label>System prompt (optional)<textarea data-field="prompt" rows="2" placeholder="Choose one action."></textarea></label>
       <details class="spawn-settings" data-start-spawns>
         <summary>Spawn locations (optional)</summary>
         <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>

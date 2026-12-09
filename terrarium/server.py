@@ -17,13 +17,13 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, StrictInt
 
-from . import analysis, messages, run_setup, workspace
+from . import abilities, analysis, messages, run_setup, workspace
 from .habitat import HEIGHT, MAX_SIDE, MIN_HEIGHT, MIN_WIDTH, WIDTH, dimensions
 from .inference import HOSTED_MODELS, Inference, available_models, demo_action, encode, hosted_action, model_view
 from .social import update_board
 from .storage import MAX_RUN_BYTES, Storage
 from .world import (
-    DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS, MAX_SIGNAL,
+    DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS,
     MAX_THINKING_TOKENS, MAX_TURNS, SYSTEM_PROMPT,
     acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, observe,
     nearby_destinations, observer_state, remaining_agents, round_agents, send_signal, tile_encounters,
@@ -53,7 +53,7 @@ class ModelAccess(BaseModel):
 
 
 class AgentPrompt(BaseModel):
-    system_prompt: str | None = Field(None, max_length=512)
+    system_prompt: str | None = None
 
     def prompt(self):
         if self.system_prompt and self.system_prompt.strip():
@@ -82,6 +82,8 @@ class Start(BaseModel):
     seed: int = Field(41, ge=0, le=2147483647)
     width: int = Field(WIDTH, ge=MIN_WIDTH, le=MAX_SIDE)
     height: int = Field(HEIGHT, ge=MIN_HEIGHT, le=MAX_SIDE)
+    workspace_width: int | None = Field(None, ge=1, le=MAX_SIDE)
+    workspace_height: int | None = Field(None, ge=1, le=MAX_SIDE)
     agents: int = Field(MAX_LOCAL_AGENTS, ge=1, le=MAX_LOCAL_AGENTS)
     mode: Literal["demo", "model", "mixed", "api"] = "model"
     reasoning: bool = True
@@ -101,7 +103,7 @@ class WarmLocal(BaseModel):
 
 class Signal(BaseModel):
     run_id: int
-    text: str = Field(min_length=1, max_length=MAX_SIGNAL)
+    text: str = Field(min_length=1)
     recipient: str | None = None
     recipients: list[str] | None = Field(None, min_length=1, max_length=MAX_AGENTS)
     thread: str | None = Field(None, min_length=1, max_length=32)
@@ -198,7 +200,14 @@ def record_response(store, run_id, started, identity, **details):
 async def request_turn(store, inference, path, keys, snapshot, agent):
     person = snapshot["agents"][agent]
     system_prompt = person.get("system_prompt", SYSTEM_PROMPT)
-    view = model_view(observe(snapshot, agent, choices(snapshot, agent)), system_prompt)
+    options = choices(snapshot, agent)
+    observation = observe(snapshot, agent, options)
+    if gained := abilities.unlocked(person, options):
+        observation["new_abilities"] = {
+            action: {"what": observation["action_help"].pop(action), "why": reason}
+            for action, reason in gained.items()
+        }
+    view = model_view(observation, system_prompt)
     agent_model = person.get("model")
     reasoning = (snapshot["reasoning"] and snapshot["mode"] != "demo"
                  and (person["provider"] is not None or agent_model not in snapshot.get("local_no_thinking", [])))
@@ -217,9 +226,18 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
         identity = {"agent": agent, "round": run["round"], "attempt": run["attempts"]}
         acknowledge_signals(run, agent, view, identity["attempt"])
         messages.acknowledge(person, view)
-        store.save(run, event("observation", **identity,
-                              system=system_prompt, view=view, reasoning_requested=reasoning, provider=provider,
-                              model=person.get("model"), mode=person.get("wire_mode", "structured") if provider else None))
+        events = []
+        if attempt == 0:
+            seen = set(person.get("seen_actions", []))
+            unlocked = [{"action": action, **notice}
+                        for action, notice in view.get("new_abilities", {}).items() if action not in seen]
+            if unlocked:
+                events.append(event("ability_unlocked", **identity, abilities=unlocked))
+            person["seen_actions"] = sorted(seen | view["actions"].keys())
+        events.append(event("observation", **identity,
+                            system=system_prompt, view=view, reasoning_requested=reasoning, provider=provider,
+                            model=person.get("model"), mode=person.get("wire_mode", "structured") if provider else None))
+        store.save_many(run, events)
         start = time.monotonic()
         try:
             raw, stats = await select_action(inference, {agent: key} if provider else {}, run, agent, view, reasoning)
@@ -508,7 +526,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         try:
             run = create_run(data.seed, count, data.mode, time.time(), data.reasoning, data.parallel, data.local_slots,
                              width=data.width, height=data.height, spawns=data.spawns, round_limit=data.round_limit,
-                             coordinate_hint=data.coordinate_hint, thinking_tokens=data.thinking_tokens)
+                             coordinate_hint=data.coordinate_hint, thinking_tokens=data.thinking_tokens,
+                             workspace_width=data.workspace_width, workspace_height=data.workspace_height)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         for person, (name, prompt) in zip(run["agents"].values(), local_configs):
@@ -558,8 +577,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
     @app.post("/api/signals")
     async def signal(data: Signal):
         run = editable_run(data.run_id)
-        message = data.text.strip()
-        if not message:
+        message = data.text
+        if not message.strip():
             raise HTTPException(422, "Write a message to send.")
         targets = data.recipients
         if data.recipient is not None:
@@ -730,8 +749,6 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
                 agent = add_agent(run, data.provider, data.budget, data.model_id(), spawn=data.spawn)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            if not agent:
-                raise HTTPException(409, "There is no unoccupied starting site with enough separation.")
             system_prompt = data.prompt()
             run["agents"][agent]["system_prompt"] = system_prompt
             key_event = event("joined", agent=agent, text="Hosted agent will start next round.",
