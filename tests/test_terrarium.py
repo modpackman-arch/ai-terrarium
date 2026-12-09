@@ -694,38 +694,45 @@ def test_hosted_compatibility_retry_counts_against_budget(tmp_path, monkeypatch)
         store.close()
 
 
-def test_all_hosted_agents_dispatch_together_even_with_one_local_slot(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("mode", "local_count", "hosted_count", "slots"), [
+    ("api", 0, 12, 1),
+    ("mixed", 4, 2, 4),
+])
+def test_hosted_requests_dispatch_alongside_local_slots(tmp_path, monkeypatch, mode, local_count, hosted_count, slots):
     from terrarium.server import take_round
     from terrarium.storage import Storage
-    from terrarium.world import MAX_AGENTS, remaining_agents
+    from terrarium.world import remaining_agents
 
-    pending = set()
+    count = local_count + hosted_count
+    pending = {}
 
     async def round_trip(store, path, run):
         all_pending = asyncio.Event()
 
         async def act(inference, keys, snapshot, agent, view, reasoning):
-            pending.add(agent)
-            if len(pending) == MAX_AGENTS:
+            pending[agent] = keys.get(agent)
+            assert set(view["actions"]) == {"wait", "inspect", "move", "mark", "remember"}
+            if len(pending) == count:
                 all_pending.set()
             await asyncio.wait_for(all_pending.wait(), timeout=1)
             return '{"action":"wait"}', {}
 
         monkeypatch.setattr("terrarium.server.select_action", act)
-        keys = dict.fromkeys(run["agents"], "mock-key")
+        keys = {agent: "mock-key" for agent, person in run["agents"].items() if person["provider"]}
         await take_round(store, None, path, keys, run, remaining_agents(run))
 
     path = tmp_path / "api-parallel.sqlite3"
     store = Storage(path)
     try:
-        run = create_run(41, MAX_AGENTS, "api", time.time(), False, True, 1)
-        for person in run["agents"].values():
+        run = create_run(41, count, mode, time.time(), False, True, slots)
+        for person in list(run["agents"].values())[local_count:]:
             person.update(provider="openai", model="custom-text-model", budget=1)
         store.create(run, {"kind": "started"})
         asyncio.run(round_trip(store, path, run))
-        assert len(pending) == MAX_AGENTS
-        assert store.load()["turns"] == MAX_AGENTS
-        assert store.load()["attempts"] == MAX_AGENTS
+        live = store.load()
+        assert len(pending) == live["turns"] == live["attempts"] == count
+        assert [pending[agent] for agent in run["agents"]] == [None] * local_count + ["mock-key"] * hosted_count
+        assert [person["calls"] for person in live["agents"].values()] == [0] * local_count + [1] * hosted_count
     finally:
         store.close()
 
@@ -822,6 +829,7 @@ def test_local_inference_dispatch_uses_each_selected_model():
         data = json.loads(request.content)
         models.append(data["model"])
         assert data["messages"][0]["content"] == SYSTEM_PROMPT
+        assert data["options"]["num_predict"] == 512
         return httpx.Response(200, json={"message": {"content": '{"action":"wait"}'}})
 
     async def check():
@@ -831,11 +839,44 @@ def test_local_inference_dispatch_uses_each_selected_model():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             inference = Inference(http, "ollama", 11434, "default")
             assert await inference.available_models() == ["small-one", "small-two"]
+            run["thinking_tokens"] = 512
             for agent in run["agents"]:
-                await select_action(inference, {}, run, agent, get_view(run, agent), False)
+                await select_action(inference, {}, run, agent, get_view(run, agent), True)
         assert models == ["small-one", "small-two"]
 
     asyncio.run(check())
+
+
+def test_ollama_warmup_deduplicates_ids_and_keeps_attempts_outside_runs(tmp_path, monkeypatch):
+    from terrarium.inference import Inference
+
+    original_warm = Inference.warm
+    warmed = []
+
+    def respond(request):
+        assert request.url.host == "127.0.0.1" and request.url.path == "/api/generate"
+        data = json.loads(request.content)
+        assert "prompt" not in data and data["options"] == {"num_ctx": 4096}
+        assert data["keep_alive"] == "10m"
+        warmed.append(data["model"])
+        return httpx.Response(200, json={"done": True})
+
+    async def warm(inference, model):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            await original_warm(Inference(http, "ollama", 11434, model), model)
+
+    async def dormant(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(Inference, "warm", warm)
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    with TestClient(app_for(tmp_path / "warm.sqlite3"), base_url="http://127.0.0.1") as client:
+        result = client.post("/api/local-models/warm", json={"models": ["qwen", " qwen ", "other"]})
+        assert result.status_code == 200
+        assert result.json()["models"] == warmed == ["qwen", "other"]
+        assert client.get("/api/runs").json() == {"runs": []}
+        assert client.post("/api/runs", json={"agents": 1}).is_success
+        assert client.post("/api/local-models/warm", json={"models": ["qwen"]}).status_code == 409
 
 
 def test_mixed_local_lineup_and_supported_provider_api_lineup(tmp_path, monkeypatch):

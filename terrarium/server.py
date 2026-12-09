@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, StrictInt
 
 from . import analysis, messages, run_setup, workspace
 from .habitat import HEIGHT, MAX_SIDE, MIN_HEIGHT, MIN_WIDTH, WIDTH, dimensions
@@ -23,15 +23,18 @@ from .inference import HOSTED_MODELS, Inference, available_models, demo_action, 
 from .social import update_board
 from .storage import MAX_RUN_BYTES, Storage
 from .world import (
-    MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS, MAX_SIGNAL, MAX_TURNS, SYSTEM_PROMPT,
+    DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS, MAX_SIGNAL,
+    MAX_THINKING_TOKENS, MAX_TURNS, SYSTEM_PROMPT,
     acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, observe,
     nearby_destinations, observer_state, remaining_agents, round_agents, send_signal, tile_encounters,
 )
 
 STATIC = Path(__file__).with_name("static")
 MAX_SIGNALS = 500
+Spawn = tuple[StrictInt, StrictInt]
 REASONS = {
     "time": "Eight-hour limit reached.",
+    "rounds": "Configured round limit reached.",
     "turns": "Turn limit reached.",
     "attempts": "Inference attempt limit reached.",
     "disk": "Storage limit reached.",
@@ -80,12 +83,20 @@ class Start(BaseModel):
     width: int = Field(WIDTH, ge=MIN_WIDTH, le=MAX_SIDE)
     height: int = Field(HEIGHT, ge=MIN_HEIGHT, le=MAX_SIDE)
     agents: int = Field(MAX_LOCAL_AGENTS, ge=1, le=MAX_LOCAL_AGENTS)
-    mode: Literal["demo", "model", "api"] = "model"
+    mode: Literal["demo", "model", "mixed", "api"] = "model"
     reasoning: bool = True
     parallel: bool = True
     local_slots: int = Field(2, ge=1, le=MAX_LOCAL_AGENTS)
     local: list[LocalStarter] = Field(default_factory=list, max_length=MAX_LOCAL_AGENTS)
     hosted: list[Starter] = Field(default_factory=list, max_length=MAX_AGENTS)
+    spawns: list[Spawn | None] = Field(default_factory=list, max_length=MAX_AGENTS)
+    round_limit: int | None = Field(None, ge=1, le=MAX_TURNS)
+    coordinate_hint: bool = True
+    thinking_tokens: int = Field(DEFAULT_THINKING_TOKENS, ge=64, le=MAX_THINKING_TOKENS)
+
+
+class WarmLocal(BaseModel):
+    models: list[str] = Field(min_length=1, max_length=MAX_LOCAL_AGENTS)
 
 
 class Signal(BaseModel):
@@ -100,6 +111,7 @@ class Signal(BaseModel):
 class Guest(HostedConfig):
     run_id: int
     reconnect: str | None = None
+    spawn: Spawn | None = None
 
 
 def event(kind, **details):
@@ -107,11 +119,13 @@ def event(kind, **details):
 
 
 def end_reason(run, path):
+    if run.get("round_limit") is not None and run["round"] > run["round_limit"]:
+        return "rounds"
     if time.time() >= run["deadline"]:
         return "time"
     if run["turns"] >= MAX_TURNS:
         return "turns"
-    attempt_limit = MAX_ATTEMPTS + (MAX_TURNS if run["reasoning"] and run["mode"] == "model" else 0)
+    attempt_limit = MAX_ATTEMPTS + (MAX_TURNS if run["reasoning"] and run["mode"] in LOCAL_RUN_MODES else 0)
     if run["attempts"] >= attempt_limit:
         return "attempts"
     if run["log_bytes"] >= MAX_RUN_BYTES or shutil.disk_usage(path.parent).free < 64 * 1024 * 1024:
@@ -130,7 +144,8 @@ async def select_action(inference, keys, run, agent, view, reasoning):
         await asyncio.sleep(0.20)
         return encode(demo_action(view, person, *dimensions(run))), {}
     seed = (run["seed"] + ((run["round"] - 1) * MAX_AGENTS) + int(agent)) % 2147483647
-    return await inference.act(view, seed, reasoning, person.get("model"), system_prompt=system_prompt)
+    return await inference.act(view, seed, reasoning, person.get("model"), system_prompt=system_prompt,
+                               thinking_tokens=run.get("thinking_tokens", DEFAULT_THINKING_TOKENS))
 
 
 def still_running(store, snapshot):
@@ -186,7 +201,7 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
     view = model_view(observe(snapshot, agent, choices(snapshot, agent)), system_prompt)
     agent_model = person.get("model")
     reasoning = (snapshot["reasoning"] and snapshot["mode"] != "demo"
-                 and agent_model not in snapshot.get("local_no_thinking", []))
+                 and (person["provider"] is not None or agent_model not in snapshot.get("local_no_thinking", [])))
     for attempt in range(2):
         run = still_running(store, snapshot)
         if not run or end_reason(run, path):
@@ -339,7 +354,11 @@ async def take_round(store, inference, path, keys, snapshot, agents):
         return
     # Resolve movement encounters from the settled round, independent of commit order.
     results.extend(encounter_events(run))
-    if local_results:
+    if run.get("round_limit") is not None and run["round"] > run["round_limit"]:
+        keys.clear()
+        run.update(status="finished", reason=REASONS["rounds"])
+        results.append(event("finished", text=run["reason"]))
+    elif local_results:
         failed = all(result.fault for result in local_results)
         run["errors"] = run["errors"] + 1 if failed else 0
         if run["errors"] >= 2:
@@ -377,6 +396,7 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
     path = Path(path)
     keys = {}
     build = run_setup.build_info()
+    warming = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -449,42 +469,58 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             "events": storage().events(run["id"], last=True, limit=100) if run else [],
         }
 
+    def require_idle():
+        previous = storage().load()
+        if previous and previous["status"] in ("running", "paused"):
+            raise HTTPException(409, "End the current run before starting another.")
+        if warming.locked():
+            raise HTTPException(409, "Wait for the local model warm-up to finish.")
+
     @app.post("/api/runs")
     async def start(data: Start):
-        def require_idle():
-            previous = storage().load()
-            if previous and previous["status"] in ("running", "paused"):
-                raise HTTPException(409, "End the current run before starting another.")
-
         require_idle()
+        has_local = data.mode in LOCAL_RUN_MODES
         local_configs = []
-        local_models = []
-        if data.mode == "model":
-            local_configs = ([(entry.model.strip(), entry.prompt()) for entry in data.local for _ in range(entry.count)]
-                             if data.local else [(model, SYSTEM_PROMPT)] * data.agents)
-            local_models = [name for name, _ in local_configs]
-            if len(local_models) > MAX_LOCAL_AGENTS or any(not name or not name.isprintable() for name in local_models):
-                raise HTTPException(422, f"Choose valid model names and up to {MAX_LOCAL_AGENTS} local agents.")
-            if engine == "llama" and len(set(local_models)) > 1:
-                catalog = await local_catalog()
-                if not set(local_models) <= set(catalog):
-                    raise HTTPException(422, "Use model IDs listed by your llama.cpp server in router mode.")
-                require_idle()
-        configs = [(config.provider, config.model_id(), config.budget, config.key(), config.prompt())
-                   for config in data.hosted for _ in range(config.count)] if data.mode == "api" else []
-        if data.mode == "api" and not 1 <= len(configs) <= MAX_AGENTS:
+        if has_local:
+            local_configs = [(entry.model.strip(), entry.prompt()) for entry in data.local for _ in range(entry.count)]
+        if data.mode == "model" and not local_configs:
+            local_configs = [(model, SYSTEM_PROMPT)] * data.agents
+        local_models = [name for name, _ in local_configs]
+        if len(local_models) > MAX_LOCAL_AGENTS or any(not name or not name.isprintable() for name in local_models):
+            raise HTTPException(422, f"Choose valid model names and up to {MAX_LOCAL_AGENTS} local agents.")
+
+        hosted = data.hosted if data.mode in ("mixed", "api") else []
+        if data.mode == "mixed" and (not local_configs or not hosted):
+            raise HTTPException(422, "Choose at least one local agent and one hosted agent for a mixed run.")
+        if data.mode == "api" and not hosted:
             raise HTTPException(422, f"Start an API-only run with between 1 and {MAX_AGENTS} agents.")
-        count = len(configs) or len(local_models) or data.agents
-        run = create_run(data.seed, count, data.mode, time.time(), data.reasoning, data.parallel, data.local_slots,
-                         width=data.width, height=data.height)
+        count = data.agents if data.mode == "demo" else len(local_configs) + sum(entry.count for entry in hosted)
+        if count > MAX_AGENTS:
+            raise HTTPException(422, f"Choose up to {MAX_AGENTS} agents total.")
+        if engine == "llama" and len(set(local_models)) > 1:
+            catalog = await local_catalog()
+            if not set(local_models) <= set(catalog):
+                raise HTTPException(422, "Use model IDs listed by your llama.cpp server in router mode.")
+            require_idle()
+
+        configs = [(entry.provider, entry.model_id(), entry.budget, entry.key(), entry.prompt())
+                   for entry in hosted for _ in range(entry.count)]
+        try:
+            run = create_run(data.seed, count, data.mode, time.time(), data.reasoning, data.parallel, data.local_slots,
+                             width=data.width, height=data.height, spawns=data.spawns, round_limit=data.round_limit,
+                             coordinate_hint=data.coordinate_hint, thinking_tokens=data.thinking_tokens)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         for person, (name, prompt) in zip(run["agents"].values(), local_configs):
             person.update(model=name, system_prompt=prompt)
         new_keys = {}
-        for agent, (provider, model_id, budget, key, prompt) in zip(run["agents"], configs):
+        hosted_agents = list(run["agents"])[len(local_configs):]
+        for agent, (provider, model_id, budget, key, prompt) in zip(hosted_agents, configs):
             run["agents"][agent].update(provider=provider, model=model_id, budget=budget, system_prompt=prompt)
             new_keys[agent] = key
-        storage().create(run, event("started", text={"demo": "Demo run started.", "model": "Model run started.",
-                                                    "api": "API-only run started."}[data.mode],
+        started_text = {"demo": "Demo run started.", "model": "Model run started.",
+                        "mixed": "Mixed run started.", "api": "API-only run started."}
+        storage().create(run, event("started", text=started_text[data.mode],
                                     seed=data.seed, width=data.width, height=data.height, vision_radius=run["vision_radius"],
                                     agents=count, local_models=local_models,
                                     reasoning=data.reasoning, parallel=data.parallel, local_slots=data.local_slots,
@@ -492,7 +528,7 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
                                                     if "system_prompt" in person},
                                     hosted=[{"provider": provider, "model": name, "budget": budget}
                                             for provider, name, budget, _, _ in configs],
-                                    engine=engine if data.mode == "model" else None,
+                                    engine=engine if has_local else None,
                                     setup=run_setup.capture(run, engine, build)))
         keys.clear()
         keys.update(new_keys)
@@ -539,6 +575,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             raise HTTPException(409, "This run has reached its signal limit.")
         if data.at_round is not None and data.at_round <= run["round"]:
             raise HTTPException(422, "Schedule the signal for a future round.")
+        if data.at_round is not None and run.get("round_limit") is not None and data.at_round > run["round_limit"]:
+            raise HTTPException(422, "Schedule the signal within the run's round limit.")
         delivery_round = data.at_round or run["round"]
         if targets and any(run["agents"][agent]["joined"] > delivery_round for agent in targets):
             raise HTTPException(409, "A recipient has not arrived by the delivery round.")
@@ -607,9 +645,14 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
 
     @app.get("/api/runs/{run_id}/analysis")
     async def run_analysis(run_id: int):
-        if not storage().load(run_id):
+        run = storage().load(run_id)
+        if not run:
             raise HTTPException(404, "Run unavailable.")
-        return analysis.summarize(storage().analysis_events(run_id))
+        agents = run["agents"]
+        known = sum(len(person["contacts"]) for person in agents.values()) // 2
+        possible = len(agents) * (len(agents) - 1) // 2
+        return {**analysis.summarize(storage().analysis_events(run_id)),
+                "rounds_completed": run["round"] - 1, "contact_pairs": {"known": known, "possible": possible}}
 
     @app.get("/api/runs/{run_id}/setup")
     async def get_setup(run_id: int):
@@ -629,6 +672,23 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
     @app.get("/api/local-models")
     async def list_local_models():
         return {"models": await local_catalog()}
+
+    @app.post("/api/local-models/warm")
+    async def warm_local(data: WarmLocal):
+        if engine != "ollama":
+            raise HTTPException(409, "Warm-up from the console is available for Ollama.")
+        require_idle()
+        models = list(dict.fromkeys(name.strip() for name in data.models))
+        if any(not name or len(name) > 200 or not name.isprintable() for name in models):
+            raise HTTPException(422, "Choose valid local model IDs.")
+        started = time.monotonic()
+        async with warming:
+            try:
+                for name in models:
+                    await app.state.inference.warm(name)
+            except httpx.HTTPError:
+                raise HTTPException(502, f"Could not warm {name}. Check Ollama and the installed model ID.") from None
+        return {"models": models, "duration_ms": round((time.monotonic() - started) * 1000)}
 
     @app.post("/api/models")
     async def models(data: ModelAccess):
@@ -650,6 +710,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         if data.reconnect:
             if data.system_prompt is not None:
                 raise HTTPException(422, "System prompts can only be set when adding an agent.")
+            if data.spawn is not None:
+                raise HTTPException(422, "Spawn locations can only be set when adding an agent.")
             agent = data.reconnect
             person = run["agents"].get(agent)
             if not person or person["provider"] != data.provider:
@@ -660,14 +722,21 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             person.pop("wire_mode", None)
             key_event = event("reconnected", agent=agent, text="Hosted agent connected.")
         else:
-            agent = add_agent(run, data.provider, data.budget, data.model_id())
+            if run.get("round_limit") is not None and run["round"] >= run["round_limit"]:
+                raise HTTPException(409, "A new agent needs another round to enter.")
+            if len(run["agents"]) >= MAX_AGENTS:
+                raise HTTPException(409, f"The habitat already has {MAX_AGENTS} agents.")
+            try:
+                agent = add_agent(run, data.provider, data.budget, data.model_id(), spawn=data.spawn)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
             if not agent:
                 raise HTTPException(409, "There is no unoccupied starting site with enough separation.")
             system_prompt = data.prompt()
             run["agents"][agent]["system_prompt"] = system_prompt
             key_event = event("joined", agent=agent, text="Hosted agent will start next round.",
                               provider=data.provider, model=data.model_id(), budget=data.budget,
-                              system_prompt=system_prompt)
+                              system_prompt=system_prompt, origin=run["agents"][agent]["origin"])
         storage().save(run, key_event)
         keys[agent] = key
         return public_view(run)

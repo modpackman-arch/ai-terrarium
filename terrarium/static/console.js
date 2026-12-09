@@ -25,6 +25,7 @@ const actionNames = {
 let state = {width: 64, height: 40, seed: 41, status: "ready", agents: [], marks: [], groups: []};
 let events = [];
 let cursor = 0;
+let feedNeedsRefresh = false;
 let selected = null;
 let trails = {};
 let terrainKey = "";
@@ -48,6 +49,7 @@ let channelRequest = 0;
 const providerNames = {openai: "OpenAI", anthropic: "Anthropic", gemini: "Google Gemini", xai: "xAI Grok", openrouter: "OpenRouter", deepseek: "DeepSeek"};
 let providers = {};
 let localModel = "qwen3.5:9b";
+let localEngine = "ollama";
 let localCatalog = [];
 const clock = new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
 
@@ -219,6 +221,7 @@ function renderRoster() {
   const elementsDetail = [
     node("strong", "Agent " + agent.id + " · " + (providerNames[agent.provider] || (state.mode === "demo" ? "Demo" : "Local"))),
     node("p", "Position " + agent.x + ", " + agent.y + " · " + agent.contacts.length + " known contacts"),
+    node("p", "Spawn tile " + agent.origin.join(", ")),
     node("p", agent.notes.length ? "Latest memory · " + agent.notes.at(-1) : "No saved memory")
   ];
   if (agent.model) elementsDetail.push(node("p", agent.model));
@@ -395,6 +398,7 @@ function renderSignalAddressing() {
   el("message").disabled = !open;
   el("signal-round").disabled = !open;
   el("signal-round").min = Math.max(2, state.round + 1);
+  el("signal-round").max = state.round_limit ?? 2400;
   el("send").disabled = !open || signalPending;
   el("send").firstChild.textContent = el("signal-round").value ? "Schedule signal " : thread ? "Send follow-up " : "Send signal ";
 }
@@ -496,6 +500,7 @@ function describe(item) {
 }
 
 function renderFeed() {
+  feedNeedsRefresh = false;
   const mode = el("filter").value;
   const feed = el("feed");
   const position = feed.scrollTop;
@@ -530,6 +535,11 @@ function renderFeed() {
     return record;
   }) : [node("p", mode === "reasoning" ? "Reasoning appears when a model returns it." : "No matching events yet.", "empty")]));
   feed.scrollTop = position;
+}
+
+function refreshFeedAtTop() {
+  // Keep the visible entries in place while the reader is away from the top.
+  if (feedNeedsRefresh && el("feed").scrollTop <= 0) renderFeed();
 }
 
 function channelChoices() {
@@ -586,9 +596,11 @@ async function renderChannel() {
 }
 
 function update(payload) {
-  if (state.id !== payload.state.id) {
+  const runChanged = state.id !== payload.state.id;
+  if (runChanged) {
     events = [];
     cursor = 0;
+    el("feed").scrollTop = 0;
     selected = null;
     selectedFile = null;
     fileHistory = null;
@@ -621,9 +633,12 @@ function update(payload) {
   el("map-status").textContent = tags[state.status];
   canvas.parentElement.style.setProperty("--map-ratio", state.width + " / " + state.height);
   el("map-info").textContent = state.width + " × " + state.height + " cells · Seed " + state.seed;
-  el("run-name").textContent = state.id ? "RUN " + String(state.id).padStart(3, "0") + (({demo: " / SCRIPTED DEMO", api: " / API ONLY", model: " / LOCAL MODEL"}[state.mode] || "")) : "OBSERVATION LAB";
+  const labels = {demo: "SCRIPTED DEMO", api: "API ONLY", model: "LOCAL MODEL", mixed: "LOCAL + API"};
+  el("run-name").textContent = state.id ? "RUN " + String(state.id).padStart(3, "0") + " / " + labels[state.mode] : "OBSERVATION LAB";
   el("agent-count").textContent = state.agents.length;
-  el("round-count").textContent = state.round || "—";
+  el("round-count").textContent = state.round_limit
+    ? Math.min(state.round, state.round_limit) + " / " + state.round_limit
+    : state.round || "—";
   el("turn-count").textContent = state.turns || "0";
   el("group-count").textContent = state.groups.length;
   el("notice").hidden = !state.reason;
@@ -633,7 +648,8 @@ function update(payload) {
   const localNames = [...new Set(state.agents.filter(a => !a.provider && a.model).map(a => a.model))];
   el("engine").textContent = state.mode === "api" ? "Hosted APIs" : state.mode === "demo" ? "Scripted agents"
     : localNames.length > 1 ? localNames.length + " local models" : localNames[0] || localModel;
-  if (state.parallel) el("engine").textContent += state.mode === "model"
+  if (state.mode === "mixed") el("engine").textContent += " + hosted APIs";
+  if (state.parallel) el("engine").textContent += ["model", "mixed"].includes(state.mode)
     ? " · " + state.local_slots + " local slots"
     : " · Parallel rounds";
   el("play-pause").hidden = !open;
@@ -657,7 +673,10 @@ function update(payload) {
   else if (el("signal-thread").value && newEvents.some(item => item.kind === "answer_signal" ||
     (item.kind === "observation" && item.view.signals?.length))) renderSignalThread();
   if (channelChoices() || newEvents.some(item => ["group_post", "bridge_post", "post_public"].includes(item.kind))) renderChannel();
-  if (newEvents.some(event => event.kind !== "observation") || !events.length) renderFeed();
+  if (runChanged || newEvents.some(event => event.kind !== "observation") || !events.length) {
+    feedNeedsRefresh = true;
+    refreshFeedAtTop();
+  }
   draw();
 }
 
@@ -727,6 +746,51 @@ function bindModels(provider, key, model, list, catalog, status) {
 const resetGuestModel = bindModels(el("provider"), el("key"), el("guest-model"), el("guest-list"),
                                  el("guest-catalog"), el("guest-model-status"));
 
+const starterCount = '[data-local="count"], [data-field="count"]';
+
+function startingSpawnGroups() {
+  if (!el("demo-spawns").hidden) return [[el("demo-spawns").querySelector("[data-spawn-list]"), el("initial")]];
+  return ["local-setup", "api-setup"].flatMap(name => {
+    const section = el(name);
+    return section.hidden ? [] : [...section.querySelectorAll(".starter")].map(row =>
+      [row.querySelector("[data-spawn-list]"), row.querySelector(starterCount)]);
+  });
+}
+
+function startingSpawnRows() {
+  return startingSpawnGroups().flatMap(([list]) => [...list.children].filter(row => !row.hidden));
+}
+
+function refreshStartingSpawns() {
+  const width = el("map-width").valueAsNumber;
+  const height = el("map-height").valueAsNumber;
+  let index = 1;
+  for (const [list, count] of startingSpawnGroups()) {
+    const size = count.validity.valid ? count.valueAsNumber : list.querySelectorAll(":scope > :not([hidden])").length;
+    while (list.children.length < size) {
+      list.append(el("spawn-position-template").content.cloneNode(true));
+    }
+    for (const [offset, row] of [...list.children].entries()) {
+      row.hidden = row.disabled = offset >= size;
+      if (row.hidden) continue;
+      row.querySelector("legend").textContent = "Agent " + String(index++).padStart(2, "0");
+      row.querySelector('[data-spawn-axis="x"]').max = width - 1;
+      row.querySelector('[data-spawn-axis="y"]').max = height - 1;
+    }
+  }
+}
+
+function readSpawn(row) {
+  const [x, y] = row.querySelectorAll("[data-spawn-axis]");
+  if (x.value === "" && y.value === "") return null;
+  if (x.value === "" || y.value === "") {
+    const settings = row.closest("details");
+    if (settings) settings.open = true;
+    throw new Error("Enter both X and Y for a spawn location, or leave both blank.");
+  }
+  return [x.valueAsNumber, y.valueAsNumber];
+}
+
 function addStarter(profile = null) {
   const container = el("starters");
   if (container.children.length >= 12) return;
@@ -776,18 +840,26 @@ function localProfiles() {
 
 function setRunMode() {
   const mode = el("mode").value;
-  if (mode === "api" && !el("starters").children.length) addStarter();
-  if (mode === "model" && !el("local-starters").children.length) addLocal();
-  el("local-setup").hidden = mode !== "model";
-  for (const field of el("local-starters").querySelectorAll("input,select,textarea")) field.disabled = mode !== "model";
+  const hasLocal = mode === "model" || mode === "mixed";
+  const hasHosted = mode === "api" || mode === "mixed";
+  if (hasHosted && !el("starters").children.length) addStarter();
+  if (hasLocal && !el("local-starters").children.length) addLocal();
+  el("local-setup").hidden = !hasLocal;
+  for (const field of el("local-starters").querySelectorAll("input,select,textarea")) field.disabled = !hasLocal;
   el("add-local").disabled = el("local-starters").children.length >= 10;
-  el("api-setup").hidden = mode !== "api";
+  el("api-setup").hidden = !hasHosted;
+  el("warm-local").hidden = localEngine !== "ollama";
   el("initial-field").hidden = mode !== "demo";
-  el("slots-field").hidden = mode !== "model" || el("schedule").value !== "parallel";
+  el("demo-spawns").hidden = mode !== "demo";
+  for (const field of el("demo-spawns").querySelectorAll("input")) field.disabled = mode !== "demo";
+  el("slots-field").hidden = !hasLocal || el("schedule").value !== "parallel";
   el("initial").disabled = mode !== "demo";
   el("slots").disabled = el("slots-field").hidden;
-  for (const field of el("starters").querySelectorAll("input,select,textarea")) field.disabled = mode !== "api";
+  el("thinking-field").hidden = !hasLocal || !el("reason").checked;
+  el("thinking-tokens").disabled = el("thinking-field").hidden;
+  for (const field of el("starters").querySelectorAll("input,select,textarea")) field.disabled = !hasHosted;
   el("add-starter").disabled = el("starters").children.length >= 12;
+  refreshStartingSpawns();
 }
 
 function hostedProfiles() {
@@ -811,6 +883,12 @@ function guestDialog(agent = null) {
   el("guest-prompt-field").hidden = Boolean(agent);
   el("guest-prompt").disabled = Boolean(agent);
   el("guest-prompt").value = "";
+  const spawn = el("guest-spawn");
+  spawn.hidden = spawn.disabled = Boolean(agent);
+  for (const axis of spawn.querySelectorAll("[data-spawn-axis]")) {
+    axis.value = "";
+    axis.max = (axis.dataset.spawnAxis === "x" ? state.width : state.height) - 1;
+  }
   el("guest-error").textContent = "";
   el("key").value = "";
   el("guest-dialog").showModal();
@@ -848,7 +926,7 @@ el("run-logs").onclick = async () => {
   el("logs-dialog").showModal();
   try {
     const {runs} = await api("/api/runs");
-    const modes = {demo: "Demo", api: "Hosted APIs", model: "Local models"};
+    const modes = {demo: "Demo", api: "Hosted APIs", model: "Local models", mixed: "Local + hosted APIs"};
     picker.replaceChildren(...runs.map(run => new Option(
       "Run " + run.id + " · " + modes[run.mode] + " · " + run.turns + " turns · " + run.status, run.id,
     )));
@@ -881,11 +959,25 @@ el("copy-run").onclick = async () => {
     el("schedule").value = setup.parallel ? "parallel" : "serial";
     el("slots").value = setup.local_slots;
     el("reason").checked = setup.reasoning;
+    el("round-limit").value = setup.round_limit ?? "";
+    el("coordinate-hint").checked = setup.coordinate_hint ?? false;
+    el("thinking-tokens").value = setup.thinking_tokens ?? 256;
     el("local-starters").replaceChildren();
     el("starters").replaceChildren();
+    el("demo-spawns").querySelector("[data-spawn-list]").replaceChildren();
     setup.local.forEach(addLocal);
     setup.hosted.forEach(addStarter);
     setRunMode();
+    if (setup.spawns) {
+      startingSpawnRows().forEach((row, index) => {
+        const spawn = setup.spawns[index];
+        if (!spawn) return;
+        const [x, y] = row.querySelectorAll("[data-spawn-axis]");
+        x.value = spawn[0];
+        y.value = spawn[1];
+        row.closest("details").open = true;
+      });
+    }
     const copy = el("copied-setup");
     const notes = ["Copied starting settings from Run " + id + "."];
     if (setup.build?.fingerprint && setup.build.fingerprint !== build.fingerprint) notes.push("The app build has changed.");
@@ -931,8 +1023,11 @@ el("load-analysis").onclick = async () => {
       const collaborators = Object.entries(data.collaborative_files).map(([file, agents]) => file + " (" + agents.join(", ") + ")");
       const {nearby, workspace, both_channels: channels} = data.opportunities;
       const {first_contact_turn: contact, forum_open_turn: forum} = data.discovery;
+      const {known, possible} = data.contact_pairs;
+      const {thinking_passes: passes, retries, responses_at_limit: capped, timeouts} = data.inference;
       card.append(
         node("strong", "Run " + ids[index]),
+        node("p", data.rounds_completed + " completed rounds · " + known + "/" + possible + " contact pairs formed"),
         node("p", "First contact · " + (contact === null ? "none" : "turn " + contact)
           + " · Forum opened · " + (forum === null ? "never" : "turn " + forum)),
         node("p", "Nearby speech · " + nearby.spoken + "/" + nearby.eligible + " eligible decisions"
@@ -940,8 +1035,11 @@ el("load-analysis").onclick = async () => {
         node("p", "Both channels available · " + channels.eligible + " decisions · " + channels.public
           + " forum posts · " + channels.private + " private messages"),
         node("p", "Invalid, failed, or skipped turns · " + (data.decisions.invalid + data.decisions.error + data.decisions.skipped)),
+        node("p", "Inference · " + retries + "/" + passes + " thinking passes retried · " + capped
+          + " reported output limits reached · " + timeouts + " timeouts"),
         node("p", "Signals · " + data.signals.delivered + " delivered · " + data.signals.observed + " in observations · "
-          + data.signals.replied + " replied · " + data.signal_outcomes.unseen + " unseen · "
+          + data.signals.replied + " deliveries answered · " + data.repeat_signal_replies + " repeat replies · "
+          + data.signal_outcomes.unseen + " unseen · "
           + data.signal_outcomes.other_action_on_first_exposure + " followed by a different action"),
         describeEvidence("Reply outcomes", replies, item => item),
         node("p", collaborators.length ? "Collaborative files · " + collaborators.join(", ") : "No files with multiple contributors"),
@@ -973,8 +1071,29 @@ el("list-local").onclick = async () => {
   } catch (error) { status.textContent = error.message; }
   finally { button.disabled = false; }
 };
+el("warm-local").onclick = async () => {
+  const button = el("warm-local");
+  const start = el("start-run");
+  const status = el("local-model-status");
+  button.disabled = start.disabled = true;
+  status.textContent = "Loading selected models into Ollama…";
+  try {
+    const models = localProfiles().map(profile => profile.model);
+    const result = await api("/api/local-models/warm", {models});
+    status.textContent = "Warmed " + result.models.length + " model(s) in " + (result.duration_ms / 1000).toFixed(1) + " s.";
+  } catch (error) { status.textContent = error.message; }
+  finally { button.disabled = start.disabled = false; }
+};
 el("mode").onchange = setRunMode;
 el("schedule").onchange = setRunMode;
+el("reason").onchange = setRunMode;
+el("run-form").addEventListener("input", event => {
+  if (event.target.matches(starterCount + ", #initial, #map-width, #map-height")) refreshStartingSpawns();
+});
+el("run-form").addEventListener("invalid", event => {
+  const settings = event.target.closest("[data-start-spawns]");
+  if (settings) settings.open = true;
+}, true);
 el("channel-picker").onchange = renderChannel;
 el("run-dialog").addEventListener("close", () => {
   for (const key of el("starters").querySelectorAll('input[type="password"]')) key.value = "";
@@ -985,6 +1104,7 @@ for (const button of document.querySelectorAll("[data-close]")) button.onclick =
 el("play-pause").onclick = () => control(state.status === "paused" ? "resume" : "pause");
 el("end").onclick = () => { if (window.confirm("End this run? Its activity log will still be available to export.")) control("end"); };
 el("filter").onchange = renderFeed;
+el("feed").addEventListener("scroll", refreshFeedAtTop, {passive: true});
 el("file-revisions").onchange = renderRevision;
 el("file-compare").onchange = renderRevisionDiff;
 el("revision-compare").ontoggle = () => { if (el("revision-compare").open) renderRevisionDiff(); };
@@ -1012,9 +1132,12 @@ el("run-form").onsubmit = async event => {
       mode: el("mode").value, seed: Number(el("seed").value),
       width: Number(el("map-width").value), height: Number(el("map-height").value),
       agents: Number(el("initial").value), reasoning: el("reason").checked,
+      round_limit: el("round-limit").value ? el("round-limit").valueAsNumber : null,
+      coordinate_hint: el("coordinate-hint").checked, thinking_tokens: el("thinking-tokens").valueAsNumber || 256,
       parallel: el("schedule").value === "parallel", local_slots: Number(el("slots").value),
-      hosted: el("mode").value === "api" ? hostedProfiles() : [],
-      local: el("mode").value === "model" ? localProfiles() : [],
+      hosted: el("api-setup").hidden ? [] : hostedProfiles(),
+      local: el("local-setup").hidden ? [] : localProfiles(),
+      spawns: startingSpawnRows().map(readSpawn),
     });
     update({state: next});
     el("run-dialog").close();
@@ -1029,7 +1152,7 @@ el("guest-form").onsubmit = async event => {
     const next = await api("/api/guests", {
       run_id: state.id, provider: el("provider").value, api_key: el("key").value,
       model: el("guest-model").value.trim(), budget: Number(el("budget").value), reconnect,
-      ...(reconnect ? {} : {system_prompt: el("guest-prompt").value}),
+      ...(reconnect ? {} : {system_prompt: el("guest-prompt").value, spawn: readSpawn(el("guest-spawn"))}),
     });
     update({state: next});
     el("guest-dialog").close();
@@ -1080,6 +1203,7 @@ canvas.onpointerdown = event => {
 new ResizeObserver(draw).observe(canvas);
 api("/api/state").then(payload => {
   localModel = payload.model;
+  localEngine = payload.engine;
   providers = payload.providers;
   update(payload);
 }).catch(() => {}).finally(connect);

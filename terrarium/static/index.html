@@ -169,7 +169,7 @@
       <div class="dialog-head"><div><h2>New run</h2><p>Choose the starting conditions.</p></div><button type="button" class="button close" data-close="run-dialog" aria-label="Close">×</button></div>
       <p id="copied-setup" class="hint" hidden></p>
       <label for="mode">Run mode</label>
-      <select id="mode"><option value="model">Local models</option><option value="api">Hosted APIs only</option><option value="demo">Scripted demo</option></select>
+      <select id="mode"><option value="model">Local models</option><option value="mixed">Local + hosted APIs</option><option value="api">Hosted APIs only</option><option value="demo">Scripted demo</option></select>
       <div class="dialog-columns">
         <div><label for="seed">World seed</label><input type="number" id="seed" min="0" max="2147483647" value="41" required></div>
         <div id="initial-field"><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
@@ -182,23 +182,36 @@
         <div><label for="schedule">Turn scheduling</label><select id="schedule"><option value="parallel">Simultaneous rounds</option><option value="serial">One at a time</option></select></div>
         <div id="slots-field"><label for="slots">Local requests at once</label><input type="number" id="slots" min="1" max="10" value="2" required></div>
       </div>
+      <label for="round-limit">Stop after completed rounds (optional)</label>
+      <input type="number" id="round-limit" min="1" max="2400" placeholder="Use standard run limits">
       <div id="local-setup">
         <p class="hint">Assign up to 10 agents across models available on your local server.</p>
         <div id="local-starters"></div>
         <div class="model-lookup">
           <button class="button small secondary" type="button" id="add-local">+ Add local model</button>
           <button class="button small subtle" type="button" id="list-local">List local models</button>
+          <button class="button small subtle" type="button" id="warm-local">Warm up Ollama</button>
           <span class="hint" id="local-model-status" role="status"></span>
         </div>
       </div>
       <div id="api-setup" hidden>
-        <p class="hint">Choose up to 12 agents across any number of models. Hosted agents send their observations to their provider. API charges apply, and keys stay in memory.</p>
+        <p class="hint">The starting lineup can have up to 12 agents total. Hosted agents send their observations to their provider. API charges apply, and keys stay in memory.</p>
         <div id="starters"></div>
-        <button class="button small secondary" type="button" id="add-starter">+ Add model</button>
+        <button class="button small secondary" type="button" id="add-starter">+ Add hosted model</button>
       </div>
-      <label class="toggle"><input type="checkbox" id="reason" checked> Capture model reasoning when available</label>
+      <details id="demo-spawns" class="spawn-settings" data-start-spawns hidden>
+        <summary>Spawn locations (optional)</summary>
+        <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
+        <div data-spawn-list></div>
+      </details>
+      <label class="toggle"><input type="checkbox" id="coordinate-hint" checked> Tell agents coordinates are relative to their starting tile</label>
+      <label class="toggle"><input type="checkbox" id="reason" checked> Request and record model reasoning when available</label>
+      <div id="thinking-field">
+        <label for="thinking-tokens">Local output token limit with thinking</label>
+        <input type="number" id="thinking-tokens" min="64" max="1024" value="256" required>
+      </div>
       <p id="run-error" role="alert" class="error"></p>
-      <button class="button primary wide" type="submit">Start run <span aria-hidden="true">↗</span></button>
+      <button class="button primary wide" type="submit" id="start-run">Start run <span aria-hidden="true">↗</span></button>
     </form>
   </dialog>
 
@@ -221,6 +234,14 @@
         <label for="guest-prompt">System prompt (optional)</label>
         <textarea id="guest-prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea>
       </div>
+      <fieldset id="guest-spawn" class="spawn-settings">
+        <legend>Spawn location (optional)</legend>
+        <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
+        <div class="dialog-columns">
+          <label>X<input type="number" min="0" placeholder="Auto" data-spawn-axis="x"></label>
+          <label>Y<input type="number" min="0" placeholder="Auto" data-spawn-axis="y"></label>
+        </div>
+      </fieldset>
       <p class="hint">Keys stay in this server session. The provider receives this agent’s observations, including messages it can read. API charges apply.</p>
       <p id="guest-error" role="alert" class="error"></p>
       <button class="button primary wide" type="submit" id="guest-submit">Add agent</button>
@@ -235,6 +256,11 @@
       </div>
       <select aria-label="Models from the local server" data-local="catalog" hidden></select>
       <label>System prompt (optional)<textarea data-local="prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea></label>
+      <details class="spawn-settings" data-start-spawns>
+        <summary>Spawn locations (optional)</summary>
+        <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
+        <div data-spawn-list></div>
+      </details>
       <button type="button" class="button small subtle" data-local="remove">Remove model</button>
     </fieldset>
   </template>
@@ -256,7 +282,21 @@
         <label>Call cap per agent<input data-field="budget" type="number" min="1" max="100" value="20" required></label>
       </div>
       <label>System prompt (optional)<textarea data-field="prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea></label>
+      <details class="spawn-settings" data-start-spawns>
+        <summary>Spawn locations (optional)</summary>
+        <p class="hint">Leave both coordinates blank for automatic placement. (0, 0) is the top-left tile.</p>
+        <div data-spawn-list></div>
+      </details>
       <button type="button" class="button small subtle" data-field="remove">Remove model</button>
+    </fieldset>
+  </template>
+  <template id="spawn-position-template">
+    <fieldset class="spawn-position">
+      <legend></legend>
+      <div class="dialog-columns">
+        <label>X<input type="number" min="0" placeholder="Auto" data-spawn-axis="x"></label>
+        <label>Y<input type="number" min="0" placeholder="Auto" data-spawn-axis="y"></label>
+      </div>
     </fieldset>
   </template>
 </body>

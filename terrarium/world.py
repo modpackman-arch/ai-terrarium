@@ -59,8 +59,11 @@ FREE_TEXT = "any nonblank text"
 MAX_SIGNAL = 500
 MAX_LOCAL_AGENTS = 10
 MAX_AGENTS = len(SITES)
+LOCAL_RUN_MODES = {"model", "mixed"}
 MAX_TURNS = 2400
 MAX_ATTEMPTS = 2500
+DEFAULT_THINKING_TOKENS = 256
+MAX_THINKING_TOKENS = 1024
 SECONDS = 8 * 60 * 60
 
 
@@ -93,7 +96,13 @@ def spawn_sites(width, height):
     return [(round(x * width / WIDTH), round(y * height / HEIGHT)) for x, y in SITES]
 
 
-def add_agent(run, provider, budget, model=None):
+def validate_spawn(spawn, width, height):
+    x, y = spawn
+    if not (0 <= x < width and 0 <= y < height):
+        raise ValueError(f"Choose a tile with X from 0 to {width - 1} and Y from 0 to {height - 1}.")
+
+
+def automatic_guest_spawn(run):
     used = {(agent["x"], agent["y"]) for agent in run["agents"].values()}
     marked = {(mark["x"], mark["y"]) for mark in run["marks"].values()}
     origins = {tuple(agent["origin"]) for agent in run["agents"].values()}
@@ -102,26 +111,55 @@ def add_agent(run, provider, budget, model=None):
         return min(abs(x - site[0]) + abs(y - site[1]) for x, y in used)
 
     sites = [site for site in spawn_sites(*dimensions(run)) if site not in origins | marked and clearance(site) >= 8]
-    if not sites:
+    return max(sites, key=clearance, default=None)
+
+
+def add_agent(run, provider, budget, model=None, *, spawn=None):
+    if len(run["agents"]) >= MAX_AGENTS:
         return None
+    if spawn is None:
+        spawn = automatic_guest_spawn(run)
+        if spawn is None:
+            return None
+    else:
+        validate_spawn(spawn, *dimensions(run))
     agent = f"{len(run['agents']) + 1:02}"
-    x, y = max(sites, key=clearance)
+    x, y = spawn
     run["agents"][agent] = new_agent(x, y, run["round"] + 1, provider, budget, model)
     return agent
 
 
-def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2, *, width=WIDTH, height=HEIGHT):
+def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2, *,
+               width=WIDTH, height=HEIGHT, spawns=(), round_limit=None, coordinate_hint=True,
+               thinking_tokens=DEFAULT_THINKING_TOKENS):
     sites = spawn_sites(width, height)
     random.Random(seed).shuffle(sites)
-    agents = {f"{i + 1:02}": new_agent(x, y) for i, (x, y) in enumerate(sites[:count])}
-    return {
+    if spawns and len(spawns) != count:
+        raise ValueError("Supply one spawn choice per starting agent.")
+    manual = [spawn for spawn in spawns if spawn is not None]
+    for spawn in manual:
+        validate_spawn(spawn, width, height)
+    if manual:
+        # Each manual tile can be within sight of at most one seeded site, even on the smallest map.
+        sites = [(x, y) for x, y in sites
+                 if all(max(abs(x - a), abs(y - b)) > VISION_RADIUS for a, b in manual)]
+        sites.sort(key=lambda site: any(abs(site[0] - x) + abs(site[1] - y) < 8 for x, y in manual))
+    automatic = iter(sites)
+    starts = spawns or [None] * min(count, len(sites))
+    agents = {f"{i:02}": new_agent(*(next(automatic) if spawn is None else spawn))
+              for i, spawn in enumerate(starts, 1)}
+    run = {
         "seed": seed, "width": width, "height": height, "vision_radius": VISION_RADIUS,
         "mode": mode, "parallel": parallel, "local_slots": local_slots,
+        "round_limit": round_limit, "coordinate_hint": coordinate_hint, "thinking_tokens": thinking_tokens,
         "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
         "files": {}, "signal_count": 0, "round": 1, "cursor": 0, "turns": 0, "attempts": 0,
         "started": now, "deadline": now + SECONDS, "status": "running",
         "reason": "", "epoch": 0, "errors": 0,
     }
+    if manual:
+        run["spawns"] = [list(spawn) if spawn is not None else None for spawn in spawns]
+    return run
 
 
 def round_agents(run):
@@ -193,7 +231,7 @@ def choices(run, agent):
             options["invite"] = {"group": groups, "to": contacts}
     if invites:
         options["join_group"] = {"group": invites}
-    signals = [signal["ref"] for signal in visible_signals(person)]
+    signals = [signal["ref"] for signal in visible_signals(person) if not signal.get("replies")]
     if signals:
         options["answer_signal"] = {"to": signals, "text": MAX_FIELD}
     options.update(social.actions_for(run, agent, groups, MAX_FIELD))
@@ -218,6 +256,8 @@ def visible_signals(person):
 
 def signal_view(person, signal):
     view = {"ref": signal["ref"], "text": signal["text"]}
+    if signal.get("replies"):
+        view["replied"] = True
     thread = [item for item in person["signals"] if item["thread"] == signal["thread"]]
     previous = next((item for item in reversed(thread) if item["ref"] == signal.get("previous")), None)
     if previous:
@@ -284,6 +324,8 @@ def observe(run, agent, options):
         "actions": options,
         "action_help": {name: ACTION_HELP[name] for name in options},
     }
+    if run.get("coordinate_hint"):
+        view["location_reference"] = "relative to your starting tile"
     marks = [mark_preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
         ("nearby_agents", nearby_agents(run, agent)), ("marks", marks),
@@ -478,6 +520,7 @@ def observer_state(run):
         "width": width,
         "height": height,
         "parallel": run.get("parallel", False),
+        "round_limit": run.get("round_limit"),
         "local_slots": run.get("local_slots", 1),
         "agents": [
             {**{key: person[key] for key in ("x", "y", "origin", "last", "turns", "notes", "contacts", "provider", "budget", "calls", "joined")}, "id": agent, "model": person.get("model")}

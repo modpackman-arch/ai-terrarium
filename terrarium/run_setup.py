@@ -4,7 +4,7 @@ from itertools import groupby
 from pathlib import Path
 
 from .habitat import dimensions
-from .world import SYSTEM_PROMPT
+from .world import DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, SYSTEM_PROMPT
 
 
 def build_info():
@@ -34,12 +34,15 @@ def capture(run, engine=None, build=None):
         profile = {"model": person.get("model"), "system_prompt": person.get("system_prompt", SYSTEM_PROMPT)}
         if person["provider"]:
             hosted.append({**profile, "provider": person["provider"], "budget": person["budget"]})
-        elif run["mode"] == "model":
+        elif run["mode"] in LOCAL_RUN_MODES:
             local.append(profile)
     width, height = dimensions(run)
     return {
         "mode": run["mode"], "seed": run["seed"], "width": width, "height": height, "agents": len(founders),
         "reasoning": run["reasoning"], "parallel": run.get("parallel", False),
         "local_slots": run.get("local_slots", 1), "local": lineup(local), "hosted": lineup(hosted),
-        "engine": engine if run["mode"] == "model" else None, "build": build,
+        "engine": engine if run["mode"] in LOCAL_RUN_MODES else None, "build": build,
+        "round_limit": run.get("round_limit"), "coordinate_hint": run.get("coordinate_hint", False),
+        "thinking_tokens": run.get("thinking_tokens", DEFAULT_THINKING_TOKENS),
+        **({"spawns": run["spawns"]} if run.get("spawns") else {}),
     }

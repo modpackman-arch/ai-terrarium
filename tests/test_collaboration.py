@@ -75,8 +75,8 @@ def test_anonymous_followups_track_delivery_and_analysis(tmp_path, monkeypatch):
         await asyncio.Event().wait()
 
     async def act(_, keys, run, agent, observation, reasoning):
-        if "signals" in observation:
-            result = {"action": "answer_signal", "to": observation["signals"][-1]["ref"], "text": "A reply"}
+        if answer := observation["actions"].get("answer_signal"):
+            result = {"action": "answer_signal", "to": answer["to"][-1], "text": "A reply"}
         else:
             result = {"action": "wait"}
         return json.dumps(result), {}
@@ -102,6 +102,13 @@ def test_anonymous_followups_track_delivery_and_analysis(tmp_path, monkeypatch):
             store.close()
         response = client.get(url, params={"recipient": "01", "ref": ref}).json()["thread"]["messages"][0]
         assert response["seen"] and response["replies"][0]["text"] == "A reply"
+        store = Storage(path)
+        try:
+            answered_view = view(store.load(), "01")
+            assert answered_view["signals"][0]["replied"]
+            assert "answer_signal" not in answered_view["actions"]
+        finally:
+            store.close()
         assert client.post("/api/signals", json={
             "run_id": run_id, "recipient": "01", "thread": ref, "text": "Describe it.",
         }).is_success
@@ -120,6 +127,7 @@ def test_anonymous_followups_track_delivery_and_analysis(tmp_path, monkeypatch):
         stats = client.get(f"/api/runs/{run_id}/analysis").json()
         assert stats["signals"] == {"delivered": 2, "observed": 2, "replied": 2, "followed_by_action": 2}
         assert stats["first_replies"]["signal"] == {"count": 2, "median_turns": 1}
+        assert stats["repeat_signal_replies"] == 0
 
 
 def test_selected_recipients_receive_separate_anonymous_deliveries(tmp_path, monkeypatch):

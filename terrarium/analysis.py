@@ -52,6 +52,8 @@ def summarize(events):
     cross_author_merges = []
     edits_after_review = []
     completed = 0
+    signal_replies = Counter()
+    inference = Counter(thinking_passes=0, retries=0, responses_at_limit=0, timeouts=0)
     decisions = Counter(valid=0, invalid=0, error=0, skipped=0)
     discovery = {"first_contact_turn": None, "forum_open_turn": None}
     opportunities = {"nearby": Counter(eligible=0, spoken=0), "workspace": Counter(eligible=0, used=0),
@@ -64,6 +66,7 @@ def summarize(events):
             for ref in event.get("deliveries", {}).values():
                 sent[ref] = ("signal", None)
         elif kind == "observation":
+            inference["thinking_passes"] += bool(event.get("reasoning_requested"))
             agent = event["agent"]
             clock = clocks[agent]
             own_turn = clock.setdefault(event["round"], len(clock) + 1)
@@ -80,7 +83,17 @@ def summarize(events):
                       if exposures.get((agent, item["ref"])) == own_turn}
             if active:
                 signal_attempts[event["attempt"]] = active
+        elif kind == "reasoning_attempt":
+            inference["retries"] += 1
+        elif kind == "model_response":
+            cap = event.get("output_limit")
+            inference["responses_at_limit"] += event.get("finish_reason") == "length" or (
+                cap is not None and event.get("output") is not None and event["output"] >= cap
+            )
+            inference["timeouts"] += event.get("outcome") == "failed" and "Timeout" in (event.get("text") or "")
         elif turn is not None:
+            if kind == "answer_signal" and event.get("reply_to"):
+                signal_replies[(event["agent"], event["reply_to"])] += 1
             if discovery["first_contact_turn"] is None and (kind == "meet" or event.get("contact")):
                 discovery["first_contact_turn"] = turn
             if discovery["forum_open_turn"] is None and event.get("board_change") == "opened":
@@ -153,6 +166,8 @@ def summarize(events):
                             "other_action_on_first_exposure": len(other_signal_actions)},
         "opportunities": opportunities,
         "decisions": decisions,
+        "inference": inference,
+        "repeat_signal_replies": sum(count - 1 for count in signal_replies.values()),
         "discovery": discovery,
         "cross_author_merges": cross_author_merges,
         "edits_after_review": edits_after_review,

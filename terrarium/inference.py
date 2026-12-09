@@ -1,6 +1,8 @@
 import json
 
-from .world import SYSTEM_PROMPT
+import httpx
+
+from .world import DEFAULT_THINKING_TOKENS, SYSTEM_PROMPT
 
 HOSTED_MODELS = {
     "openai": "gpt-5-mini",
@@ -102,25 +104,37 @@ class Inference:
         response.raise_for_status()
         return sorted({entry[field] for entry in response.json()[collection] if isinstance(entry.get(field), str)})
 
-    async def act(self, view, seed, reasoning, model=None, *, system_prompt=SYSTEM_PROMPT):
+    async def warm(self, model):
+        response = await self.http.post(
+            self.url + "/api/generate",
+            json={"model": model, "stream": False, "keep_alive": "10m", "options": {"num_ctx": 4096}},
+            timeout=httpx.Timeout(120, connect=3),
+        )
+        response.raise_for_status()
+
+    async def act(self, view, seed, reasoning, model=None, *, system_prompt=SYSTEM_PROMPT,
+                  thinking_tokens=DEFAULT_THINKING_TOKENS):
         model = model or self.model
+        output_limit = thinking_tokens if reasoning else 192
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": encode(view)}]
         schema = action_schema(view["actions"])
         if self.engine == "ollama":
             data = {
                 "model": model, "messages": messages, "stream": False, "think": reasoning,
                 "format": schema, "keep_alive": "10m",
-                "options": {"num_ctx": 4096, "num_predict": 256 if reasoning else 192, "temperature": 0.8, "seed": seed},
+                "options": {"num_ctx": 4096, "num_predict": output_limit, "temperature": 0.8, "seed": seed},
             }
             response = await self.http.post(self.url + "/api/chat", json=data)
             response.raise_for_status()
             data = response.json()
-            stats = {"input": data.get("prompt_eval_count"), "output": data.get("eval_count")}
+            stats = {"input": data.get("prompt_eval_count"), "output": data.get("eval_count"),
+                     "output_limit": output_limit, "finish_reason": data.get("done_reason"),
+                     "load_ms": round(data["load_duration"] / 1_000_000) if isinstance(data.get("load_duration"), int) else None}
             message = data["message"]
             return message.get("content") or "", {**stats, **trace(message.get("thinking"), "Model reasoning")}
         data = {
             "model": model, "messages": messages, "stream": False, "cache_prompt": False,
-            "chat_template_kwargs": {"enable_thinking": reasoning}, "max_tokens": 256 if reasoning else 192,
+            "chat_template_kwargs": {"enable_thinking": reasoning}, "max_tokens": output_limit,
             "temperature": 0.8, "seed": seed,
             "response_format": {"type": "json_schema", "json_schema": {"name": "action", "schema": schema}},
         }
@@ -128,9 +142,11 @@ class Inference:
         response.raise_for_status()
         data = response.json()
         usage = data.get("usage", {})
-        message = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        message = choice["message"]
         return message.get("content") or "", {
             "input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
+            "output_limit": output_limit, "finish_reason": choice.get("finish_reason"),
             **trace(message.get("reasoning_content"), "Model reasoning"),
         }
 

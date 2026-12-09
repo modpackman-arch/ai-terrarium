@@ -137,7 +137,8 @@ def test_late_arrival_starts_clean_and_gains_access_through_discovery(tmp_path, 
         initial, = [entry for entry in store.events(run_id) if entry["kind"] == "observation"
                     and entry["agent"] == "03"]
         assert initial["system"] == "Choose one action."
-        assert set(initial["view"]) == {"location", "terrain", "actions", "action_help"}
+        assert set(initial["view"]) == {"location", "terrain", "actions", "action_help", "location_reference"}
+        assert initial["view"]["location_reference"] == "relative to your starting tile"
         assert set(initial["view"]["actions"]) == {"wait", "inspect", "move", "mark", "remember"}
         run = store.load()
         run["agents"]["03"].update(x=run["agents"]["01"]["x"], y=run["agents"]["01"]["y"])
@@ -218,3 +219,124 @@ def test_run_setup_preserves_hosted_configuration_without_credentials(tmp_path, 
         assert setup["hosted"] == [{"provider": "openrouter", "model": "example/original",
                                      "system_prompt": "Choose carefully.", "count": 2, "budget": 12}]
         assert "test-hosted-key" not in json.dumps(bundle)
+
+
+def test_mixed_run_starts_both_lineups_and_copies_them_without_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    key = "test-mixed-hosted-key"
+    local = {"model": "qwen3.5:9b-q4_K_M", "count": 4, "system_prompt": "Choose one action."}
+    hosted = {"provider": "deepseek", "model": "deepseek-flash", "count": 2, "budget": 10,
+              "system_prompt": "Choose carefully."}
+    payload = {"mode": "mixed", "local": [local], "hosted": [{**hosted, "api_key": key}], "local_slots": 4}
+    with TestClient(app_for(tmp_path / "mixed.sqlite3"), base_url="http://127.0.0.1") as client:
+        for overrides in (
+            {"local": []}, {"hosted": []}, {"local": [{**local, "count": 10}], "hosted": [{**hosted, "api_key": key, "count": 3}]},
+            {"local": [{**local, "count": 10}, {**local, "count": 1}]},
+        ):
+            assert client.post("/api/runs", json={**payload, **overrides}).status_code == 422
+        result = client.post("/api/runs", json=payload)
+        assert result.status_code == 200
+        run = result.json()
+        assert run["mode"] == "mixed" and run["parallel"] and run["local_slots"] == 4
+        assert not run["board"]["open"]
+        assert [(agent["model"], agent["provider"]) for agent in run["agents"]] == (
+            [(local["model"], None)] * 4 + [(hosted["model"], hosted["provider"])] * 2
+        )
+        assert all(agent["entered"] and agent["joined"] == 1 and not agent["contacts"] for agent in run["agents"])
+        assert all(agent["connected"] for agent in run["agents"][4:])
+        run_url = f"/api/runs/{run['id']}"
+        saved = client.get(run_url + "/setup")
+        setup = saved.json()["setup"]
+        assert (setup["mode"], setup["agents"], setup["engine"], setup["local_slots"]) == ("mixed", 6, "ollama", 4)
+        assert setup["local"] == [local] and setup["hosted"] == [hosted]
+        assert key not in result.text + saved.text + client.get(run_url + "/export").text
+
+
+def test_custom_spawns_follow_lineup_order_and_guests_keep_their_arrival_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    path = tmp_path / "spawns.sqlite3"
+    qwen = "qwen3.5:9b-q4_K_M"
+    hosted = {"provider": "deepseek", "model": "deepseek-flash", "api_key": "mock-spawn-key"}
+    spawns = [[0, 0], [1, 0], [31, 23], [16, 22], [23, 23]]
+    payload = {"mode": "mixed", "width": 32, "height": 24, "local": [{"model": qwen, "count": 4}],
+               "hosted": [hosted], "spawns": spawns}
+    with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
+        for invalid in ([[0, 0]], [[0, 0]] * 4 + [[32, 0]], [[0, 0]] * 4 + [[0, 23.5]]):
+            assert client.post("/api/runs", json={**payload, "spawns": invalid}).status_code == 422
+        created = client.post("/api/runs", json=payload)
+        assert created.status_code == 200
+        initial = created.json()
+        assert [person["origin"] for person in initial["agents"]] == spawns
+        assert [person["model"] for person in initial["agents"]] == [qwen] * 4 + [hosted["model"]]
+        run_id = initial["id"]
+        setup = client.get(f"/api/runs/{run_id}/setup").json()["setup"]
+        assert setup["spawns"] == spawns
+        assert setup["local"][0]["count"] == 4
+        guest = {**hosted, "run_id": run_id}
+        assert client.post("/api/guests", json={**guest, "spawn": [0, 24]}).status_code == 422
+        assert client.post("/api/guests", json={**guest, "spawn": [2, 2], "reconnect": "05"}).status_code == 422
+        joined = client.post("/api/guests", json={**guest, "spawn": [0, 0]})
+        assert joined.status_code == 200
+        newcomer = joined.json()["agents"][-1]
+        assert newcomer["origin"] == [0, 0] and newcomer["joined"] == 2
+        assert not newcomer["entered"] and not newcomer["contacts"]
+        store = Storage(path)
+        try:
+            run = store.load()
+            assert view(run, "01")["nearby_agents"] == [{"offset_from_you": [1, 0], "direction": "east"}]
+            assert not tile_encounters(run)
+            run["round"] = 2
+            meeting, = tile_encounters(run)
+            assert (meeting["agent"], meeting["to"], meeting["location"]) == ("01", "06", [0, 0])
+            observation = view(run, "06")
+            assert observation["location"] == [0, 0] and "origin" not in observation
+            assert "folder" not in observation and "post_public" not in observation["actions"]
+        finally:
+            store.close()
+
+
+def test_automatic_starting_tiles_avoid_sight_of_custom_spawns():
+    from terrarium.world import MAX_AGENTS, spawn_sites
+
+    width, height = 32, 24
+    sites = spawn_sites(width, height)
+    spawns = [sites[0], sites[0], (sites[2][0] + 1, sites[2][1] + 1)] + [None] * (MAX_AGENTS - 3)
+    run = create_run(41, MAX_AGENTS, "api", 0, width=width, height=height, spawns=spawns)
+    assert len(run["agents"]) == MAX_AGENTS
+    automatic = [person["origin"] for person in list(run["agents"].values())[3:]]
+    assert len(set(map(tuple, automatic))) == len(automatic)
+    assert all(max(abs(x - a), abs(y - b)) > 1 for x, y in automatic for a, b in spawns[:3])
+    assert add_agent(run, "deepseek", 10, spawn=(0, 0)) is None
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_experiment_stops_at_the_end_of_the_configured_round(tmp_path, monkeypatch, parallel):
+    async def wait_action(*args):
+        return '{"action":"wait"}', {}
+
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    monkeypatch.setattr("terrarium.server.select_action", wait_action)
+    path = tmp_path / "round-limit.sqlite3"
+    with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
+        start = client.post("/api/runs", json={"agents": 4, "round_limit": 2, "parallel": parallel,
+                                               "coordinate_hint": False, "thinking_tokens": 512}).json()
+        run_id = start["id"]
+        setup = client.get(f"/api/runs/{run_id}/setup").json()["setup"]
+        assert (setup["round_limit"], setup["coordinate_hint"], setup["thinking_tokens"]) == (2, False, 512)
+        assert client.post("/api/signals", json={"run_id": run_id, "at_round": 3, "text": "Too late"}).status_code == 422
+        store = Storage(path)
+        try:
+            asyncio.run(complete_round(store, path))
+            asyncio.run(complete_round(store, path))
+            final = store.load()
+            assert final["turns"] == 8 and final["round"] == 3 and final["status"] == "finished"
+            assert all(person["turns"] == 2 for person in final["agents"].values())
+            attempts = [event for event in store.events(run_id) if event["kind"] == "observation"]
+            assert all("location_reference" not in attempt["view"] for attempt in attempts)
+            assert store.events(run_id, last=True, limit=1)[0]["text"] == "Configured round limit reached."
+        finally:
+            store.close()
+        summary = client.get(f"/api/runs/{run_id}/analysis").json()
+        assert summary["rounds_completed"] == 2
+        assert summary["contact_pairs"] == {"known": 0, "possible": 6}
+        assert summary["inference"]["thinking_passes"] == 8

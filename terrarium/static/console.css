@@ -165,6 +165,12 @@ dialog form { display: grid; gap: 9px; }
 .starter { margin: 9px 0; padding: 9px; border: 1px solid var(--border); border-radius: 8px; min-width: 0; }
 .starter legend { color: var(--accent); padding-inline: 4px; font-size: 11px; }
 .starter input, .starter select, .starter textarea, #guest-prompt, #schedule, #slots { margin-top: 5px; }
+.spawn-settings { margin: 8px 0; }
+.spawn-settings summary { font-size: 12px; color: var(--accent); cursor: pointer; }
+fieldset.spawn-settings, .spawn-position { padding: 6px 9px; border: 1px solid var(--border); border-radius: 8px; min-width: 0; }
+.spawn-position { margin-top: 6px; }
+.spawn-settings legend { font-size: 11px; color: var(--accent); padding-inline: 4px; }
+.spawn-settings .hint { margin-top: 4px; }
 .model-lookup { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .channel-log { min-height: 110px; }
 .channels .select-label { flex: 0 1 44%; }

@@ -85,8 +85,14 @@ class Storage:
 
     def analysis_events(self, run_id):
         rows = self.db.execute("""
-            SELECT event FROM events WHERE run_id=? AND
-            (json_extract(event, '$.kind') IN ('observation', 'signal') OR json_type(event, '$.turn') IS NOT NULL)
+            SELECT CASE json_extract(event, '$.kind') WHEN 'model_response' THEN json_object(
+                'kind', 'model_response', 'outcome', json_extract(event, '$.outcome'),
+                'finish_reason', json_extract(event, '$.finish_reason'), 'output', json_extract(event, '$.output'),
+                'output_limit', json_extract(event, '$.output_limit'), 'text', json_extract(event, '$.text')
+            ) ELSE event END AS event
+            FROM events WHERE run_id=? AND
+            (json_extract(event, '$.kind') IN ('observation', 'model_response', 'reasoning_attempt', 'signal')
+             OR json_type(event, '$.turn') IS NOT NULL)
             ORDER BY seq
         """, (run_id,))
         return (json.loads(row["event"]) for row in rows)
