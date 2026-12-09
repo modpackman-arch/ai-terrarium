@@ -853,14 +853,14 @@ def test_mixed_local_lineup_and_supported_provider_api_lineup(tmp_path, monkeypa
         hosted = client.post("/api/runs", json={"mode": "api", "hosted": [
             {"provider": provider, "model": "custom-" + provider, "api_key": "mock-api-key",
              "system_prompt": "Look around." if provider == "openai" else None}
-            for provider in ("openai", "anthropic", "gemini", "xai", "openrouter")
+            for provider in ("openai", "anthropic", "gemini", "xai", "openrouter", "deepseek")
         ]}).json()
-        assert len(hosted["agents"]) == 5
-        assert {agent["provider"] for agent in hosted["agents"]} == {"openai", "anthropic", "gemini", "xai", "openrouter"}
+        assert len(hosted["agents"]) == 6
+        assert {agent["provider"] for agent in hosted["agents"]} == {"openai", "anthropic", "gemini", "xai", "openrouter", "deepseek"}
         assert "mock-api-key" not in json.dumps(hosted)
         exported = client.get(f'/api/runs/{hosted["id"]}/export').text
         prompts = json.loads(exported.splitlines()[0])["system_prompts"]
-        assert prompts == {"01": "Look around.", **{agent: SYSTEM_PROMPT for agent in ("02", "03", "04", "05")}}
+        assert prompts == {"01": "Look around.", **{agent: SYSTEM_PROMPT for agent in ("02", "03", "04", "05", "06")}}
 
 
 

@@ -39,7 +39,7 @@ REASONS = {
 
 
 class ModelAccess(BaseModel):
-    provider: Literal["openai", "anthropic", "gemini", "xai", "openrouter"]
+    provider: Literal["openai", "anthropic", "gemini", "xai", "openrouter", "deepseek"]
     api_key: SecretStr
 
     def key(self):
@@ -149,7 +149,7 @@ def available(person, agent, keys):
 def compatibility_mode(provider, exc):
     if exc.response.status_code not in (400, 403, 404, 422):
         return None
-    if provider in ("openai", "xai"):
+    if provider in ("openai", "xai", "deepseek"):
         if exc.response.status_code == 404 or "chat/completions" in exc.response.text.lower():
             return "chat"
     return "plain"
@@ -250,7 +250,9 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
             action = None
         if provider and isinstance(action, dict):
             action = {name: value for name, value in action.items() if value is not None}
-        if reasoning and not provider and attempt == 0 and action_error(view["actions"], action):
+        can_retry = not provider or (provider == "deepseek" and keys.get(agent) == key
+                                     and available(current["agents"][agent], agent, keys))
+        if reasoning and can_retry and attempt == 0 and action_error(view["actions"], action):
             store.save(current, event("reasoning_attempt", **identity,
                                       text="No valid action in the thinking pass. Retrying for an action."))
             reasoning = False

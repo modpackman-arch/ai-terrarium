@@ -8,6 +8,7 @@ HOSTED_MODELS = {
     "gemini": "gemini-3.5-flash-lite",
     "xai": "grok-4.3",
     "openrouter": "openai/gpt-5-mini",
+    "deepseek": "deepseek-flash",
 }
 HOSTED_OUTPUT_LIMIT = 800
 
@@ -185,6 +186,7 @@ def provider_connection(provider, key):
         "openai": "https://api.openai.com/v1",
         "xai": "https://api.x.ai/v1",
         "openrouter": "https://openrouter.ai/api/v1",
+        "deepseek": "https://api.deepseek.com",
     }[provider]
     return endpoint, {"Authorization": f"Bearer {key}"}
 
@@ -200,7 +202,12 @@ async def available_models(http, provider, key):
                       "endpoints": "/api/v1/chat/completions"}
         response = await http.get(endpoint + "/models", headers=headers, params=params)
         response.raise_for_status()
-        return sorted({item["id"] for item in response.json()["data"] if isinstance(item.get("id"), str)})
+        models = response.json()["data"]
+        if provider == "deepseek":
+            models = [item for item in models if all(
+                "text" in (item.get(field) or ["text"]) for field in ("input_modalities", "output_modalities")
+            )]
+        return sorted({item["id"] for item in models if isinstance(item.get("id"), str)})
 
     names = set()
     params = {"pageSize": 1000}
@@ -254,22 +261,28 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
         return await gemini_action(http, endpoint, headers, model, prompt,
                                    schema if wire_mode == "structured" else None, reasoning, system_prompt)
     messages = [{"role": "user", "content": prompt}]
-    if provider == "openrouter" or (provider in ("openai", "xai") and wire_mode == "chat"):
+    if provider == "openrouter" or (provider in ("openai", "xai", "deepseek") and wire_mode == "chat"):
         body = {
             "model": model, "messages": [{"role": "system", "content": system_prompt}, *messages],
-            ("max_tokens" if provider == "xai" else "max_completion_tokens"): HOSTED_OUTPUT_LIMIT,
+            ("max_tokens" if provider in ("xai", "deepseek") else "max_completion_tokens"): HOSTED_OUTPUT_LIMIT,
         }
         if provider == "openrouter" and wire_mode == "structured":
             body["response_format"] = {"type": "json_schema",
                                        "json_schema": {"name": "action", "schema": schema, "strict": True}}
             body["provider"] = {"require_parameters": True}
+        if provider == "deepseek":
+            body["reasoning_effort"] = "low" if reasoning else "none"
+            body["response_format"] = {"type": "json_object"}
+            body["messages"][-1]["content"] += '\nJSON shape: {"action":"<selected action>"} plus the listed fields for that action.'
         response = await http.post(endpoint + "/chat/completions", headers=headers, json=body)
         response.raise_for_status()
         data = response.json()
         message = data["choices"][0]["message"]
         usage = data.get("usage") or {}
         visible_reasoning = ""
-        if reasoning:
+        if reasoning and provider == "deepseek":
+            visible_reasoning = message.get("reasoning_content")
+        elif reasoning:
             visible_reasoning = message.get("reasoning") or "\n".join(
                 (item.get("summary") or item.get("text") or "")
                 for item in message.get("reasoning_details") or []
@@ -277,17 +290,26 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
             )
         return message.get("content") or "", {
             "input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
+            **({"reasoning_tokens": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")}
+               if provider == "deepseek" else {}),
             **trace(visible_reasoning, "Provider reasoning"),
         }
 
-    if provider in ("openai", "xai"):
+    if provider in ("openai", "xai", "deepseek"):
         body = {"model": model, "instructions": system_prompt, "input": prompt,
-                "store": False, "max_output_tokens": HOSTED_OUTPUT_LIMIT}
+                "max_output_tokens": HOSTED_OUTPUT_LIMIT}
         if provider == "xai":
             body.pop("instructions")
             body["input"] = [{"role": "system", "content": system_prompt}, *messages]
+        if provider == "deepseek":
+            body["reasoning"] = {"effort": "low" if reasoning else "none"}
+        else:
+            body["store"] = False
         if wire_mode == "structured":
-            body["text"] = {"format": {"type": "json_schema", "name": "action", "schema": schema, "strict": True}}
+            format_config = {"type": "json_schema", "name": "action", "schema": schema}
+            if provider != "deepseek":
+                format_config["strict"] = True
+            body["text"] = {"format": format_config}
             if provider == "openai" and reasoning:
                 body["reasoning"] = {"effort": "low", "summary": "auto"}
             elif provider == "xai" and model in {"grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7"}:
@@ -299,6 +321,14 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
         usage = data.get("usage") or {}
         raw = "".join(block["text"] for item in output if item["type"] == "message"
                       for block in item["content"] if block["type"] == "output_text")
+        if provider == "deepseek":
+            thinking = "\n".join(block["text"] for item in output if item["type"] == "reasoning"
+                                  for block in item.get("content", []) if block["type"] == "reasoning_text")
+            return raw, {
+                "input": usage.get("input_tokens"), "output": usage.get("output_tokens"),
+                "reasoning_tokens": (usage.get("output_tokens_details") or {}).get("reasoning_tokens"),
+                **trace(thinking if reasoning else "", "Provider reasoning"),
+            }
         summary = "\n".join(block["text"] for item in output if item["type"] == "reasoning"
                             for block in item.get("summary", []) if block.get("type") in ("summary_text", "text"))
     else:
