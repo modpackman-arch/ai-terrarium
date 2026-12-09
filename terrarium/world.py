@@ -304,8 +304,11 @@ def add_inbox(run, agent, item, group=None):
     messages.add_inbox(run, agent, item, group)
 
 
-def send_signal(run, text, ref, target=None, thread=None):
-    recipients = [target] if target else list(run["agents"])
+def send_signal(run, text, ref, target: str | list[str] | None = None, thread=None):
+    if isinstance(target, str):
+        target = [target]
+    recipients = list(run["agents"]) if target is None else list(dict.fromkeys(target))
+    scope = "all" if target is None else "private" if len(recipients) == 1 else "selected"
     for agent in recipients:
         signals = run["agents"][agent]["signals"]
         previous = next((item for item in reversed(signals) if item["thread"] == thread), None)
@@ -316,7 +319,7 @@ def send_signal(run, text, ref, target=None, thread=None):
         signals.append(entry)
     run["signal_count"] += 1
     return {"kind": "signal", "ref": ref, "thread": thread or ref, "text": text, "recipients": recipients,
-            "scope": "private" if target else "all", "turn": run["turns"],
+            "scope": scope, "turn": run["turns"],
             "deliveries": {agent: run["agents"][agent]["signals"][-1]["ref"] for agent in recipients}}
 
 

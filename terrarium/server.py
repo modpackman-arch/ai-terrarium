@@ -92,6 +92,7 @@ class Signal(BaseModel):
     run_id: int
     text: str = Field(min_length=1, max_length=MAX_SIGNAL)
     recipient: str | None = None
+    recipients: list[str] | None = Field(None, min_length=1, max_length=MAX_AGENTS)
     thread: str | None = Field(None, min_length=1, max_length=32)
 
 
@@ -502,14 +503,23 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         message = data.text.strip()
         if not message:
             raise HTTPException(422, "Write a message to send.")
-        if data.recipient is not None and data.recipient not in run["agents"]:
-            raise HTTPException(404, "That agent is unavailable.")
+        targets = data.recipients
+        if data.recipient is not None:
+            if targets is not None:
+                raise HTTPException(422, "Supply a recipient or a recipient list.")
+            targets = [data.recipient]
+        if targets is not None:
+            targets = list(dict.fromkeys(targets))
+            if any(agent not in run["agents"] for agent in targets):
+                raise HTTPException(404, "One or more recipients are unavailable.")
         if run["signal_count"] >= MAX_SIGNALS:
             raise HTTPException(409, "This run has reached its signal limit.")
-        if data.thread and (not data.recipient or not any(item["thread"] == data.thread
-                             for item in run["agents"][data.recipient]["signals"])):
-            raise HTTPException(404, "That signal thread is unavailable for this recipient.")
-        details = send_signal(run, message, secrets.token_hex(5), data.recipient, data.thread)
+        if data.thread:
+            if not targets or len(targets) != 1:
+                raise HTTPException(422, "Choose one recipient for a thread follow-up.")
+            if not any(item["thread"] == data.thread for item in run["agents"][targets[0]]["signals"]):
+                raise HTTPException(404, "That signal thread is unavailable for this recipient.")
+        details = send_signal(run, message, secrets.token_hex(5), targets, data.thread)
         storage().save(run, event(**details))
         return {"recipients": details["recipients"]}
 

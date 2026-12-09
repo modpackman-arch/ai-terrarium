@@ -37,6 +37,7 @@ let versionKey = "";
 let fileHistory = null;
 let signalRequest = 0;
 let threadRequest = 0;
+let signalPending = false;
 let analysisRequest = 0;
 let channelKey = "";
 let channelRequest = 0;
@@ -336,19 +337,53 @@ async function loadSignalThreads() {
   }
 }
 
+function renderSignalAddressing() {
+  const [recipient, thread] = el("signal-thread").value.split("/");
+  const open = ["running", "paused"].includes(state.status);
+  const selectRecipients = !thread && el("signal-audience").value === "selected";
+  el("signal-audience-config").hidden = Boolean(thread);
+  el("signal-audience").disabled = Boolean(thread) || !open;
+  el("signal-recipient-config").hidden = !selectRecipients;
+  el("recipient").disabled = el("recipient-picker").disabled = !selectRecipients || !open;
+  el("recipient").required = selectRecipients && open;
+  el("signal-followup-target").hidden = !thread;
+  el("signal-followup-target").textContent = thread ? "Replying to @" + recipient : "";
+  el("message").disabled = !open;
+  el("send").disabled = !open || signalPending;
+  el("send").firstChild.textContent = thread ? "Send follow-up " : "Send signal ";
+}
+
+function mentionTokens() {
+  return el("recipient").value.trim().split(/[\s,]+/).filter(Boolean);
+}
+
+function addressSignal() {
+  const [recipient, thread] = el("signal-thread").value.split("/");
+  if (thread) return {recipient, thread};
+  if (el("signal-audience").value === "all") return {};
+  const tokens = mentionTokens();
+  if (!tokens.length) throw new Error("Enter at least one recipient, such as @01.");
+  const known = new Set(state.agents.map(agent => agent.id));
+  const recipients = tokens.map(token => {
+    const match = /^@(\d{1,2})$/.exec(token);
+    const id = match?.[1].padStart(2, "0");
+    if (!known.has(id)) throw new Error("Unknown recipient " + token + ". Use an agent's @ number.");
+    return id;
+  });
+  return {recipients: [...new Set(recipients)]};
+}
+
 async function renderSignalThread() {
   const id = state.id;
   const request = ++threadRequest;
   const [recipient, ref] = el("signal-thread").value.split("/");
   const transcript = el("signal-transcript");
   transcript.hidden = !ref;
-  el("recipient").disabled = Boolean(ref) || !["running", "paused"].includes(state.status);
-  el("send").firstChild.textContent = ref ? "Send follow-up " : "Send signal ";
+  renderSignalAddressing();
   if (!ref) {
     transcript.replaceChildren();
     return;
   }
-  el("recipient").value = recipient;
   try {
     const {thread} = await api("/api/runs/" + id + "/signal-threads?" + new URLSearchParams({recipient, ref}));
     if (request !== threadRequest || id !== state.id) return;
@@ -368,6 +403,7 @@ async function renderSignalThread() {
 
 function describe(item) {
   if (item.kind === "signal") {
+    if (item.scope === "selected") return "Selected signal → " + item.recipients.map(id => "@" + id).join(", ");
     return item.scope === "private" ? "Private signal → Agent " + item.recipients[0] : "Broadcast signal";
   }
   if (item.kind === "answer_signal") return "Agent " + item.agent + " · Signal reply";
@@ -482,6 +518,9 @@ function update(payload) {
     el("signal-thread").replaceChildren(new Option("New signal", ""));
     el("signal-thread").hidden = el("signal-thread-label").hidden = true;
     el("signal-transcript").hidden = true;
+    el("signal-audience").value = "selected";
+    el("recipient").value = "";
+    el("signal-status").textContent = "";
     trails = {};
   }
   state = payload.state;
@@ -522,19 +561,15 @@ function update(payload) {
   el("play-pause").textContent = state.status === "paused" ? "Resume" : "Pause";
   el("end").hidden = !open;
   el("run-logs").hidden = !state.id;
-  for (const control of ["recipient", "message", "send"]) el(control).disabled = !open;
   const list = state.agents.map(a => a.id).join(",");
   if (agentList !== list) {
     agentList = list;
-    const before = el("recipient").value;
-    const recipients = [new Option("All agents", ""), ...state.agents.map(a => new Option("Agent " + a.id + " · private", a.id))];
-    el("recipient").replaceChildren(...recipients);
-    if (state.agents.some(a => a.id === before)) el("recipient").value = before;
+    el("recipient-picker").replaceChildren(new Option("Add @", ""),
+      ...state.agents.map(agent => new Option("@" + agent.id, agent.id)));
   }
   renderRoster();
   renderWorkspace();
-  el("recipient").disabled = !open || Boolean(el("signal-thread").value);
-  el("send").firstChild.textContent = el("signal-thread").value ? "Send follow-up " : "Send signal ";
+  renderSignalAddressing();
   const newSignal = newEvents.some(item => item.kind === "signal");
   if (state.signals && (newSignal || el("signal-thread").hidden)) loadSignalThreads();
   else if (el("signal-thread").value && newEvents.some(item => item.kind === "answer_signal" ||
@@ -790,6 +825,17 @@ el("end").onclick = () => { if (window.confirm("End this run? Its activity log w
 el("filter").onchange = renderFeed;
 el("file-revisions").onchange = renderRevision;
 el("signal-thread").onchange = renderSignalThread;
+el("signal-audience").onchange = renderSignalAddressing;
+el("recipient-picker").onchange = () => {
+  const picker = el("recipient-picker");
+  const id = picker.value;
+  if (!id) return;
+  const tokens = mentionTokens();
+  if (tokens.at(-1) === "@") tokens.pop();
+  if (!tokens.some(token => token === "@" + id || token === "@" + Number(id))) tokens.push("@" + id);
+  el("recipient").value = tokens.join(" ");
+  picker.value = "";
+};
 el("trails").onchange = draw;
 el("message").oninput = () => { el("counter").textContent = el("message").value.length + " / 500"; };
 el("run-form").onsubmit = async event => {
@@ -827,21 +873,30 @@ el("guest-form").onsubmit = async event => {
 };
 el("signal").onsubmit = async event => {
   event.preventDefault();
-  const button = el("send");
-  button.disabled = true;
-  const recipient = el("recipient").value;
-  const [, thread] = el("signal-thread").value.split("/");
+  if (signalPending) return;
+  signalPending = true;
+  renderSignalAddressing();
+  const runId = state.id;
   const message = el("message").value;
   try {
-    const result = await api("/api/signals", {run_id: state.id, text: message, recipient: recipient || null, thread: thread || null});
+    const address = addressSignal();
+    const result = await api("/api/signals", {run_id: runId, text: message, ...address});
+    if (state.id !== runId) return;
     if (el("message").value === message) {
       el("message").value = "";
       el("message").oninput();
     }
-    el("signal-status").textContent = recipient ? "Queued for Agent " + recipient + "." : "Queued for " + result.recipients.length + " agents.";
-    if (thread) renderSignalThread();
-  } catch (error) { el("signal-status").textContent = error.message; }
-  finally { button.disabled = !["running", "paused"].includes(state.status); }
+    const audience = address.recipient || address.recipients
+      ? result.recipients.map(id => "@" + id).join(", ")
+      : "all " + result.recipients.length + " agents";
+    el("signal-status").textContent = "Queued for " + audience + ".";
+    if (address.thread) renderSignalThread();
+  } catch (error) {
+    if (state.id === runId) el("signal-status").textContent = error.message;
+  } finally {
+    signalPending = false;
+    renderSignalAddressing();
+  }
 };
 canvas.onpointerdown = event => {
   const rect = canvas.getBoundingClientRect();

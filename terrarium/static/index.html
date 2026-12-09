@@ -90,8 +90,21 @@
           <label id="signal-thread-label" for="signal-thread" hidden>Conversation</label>
           <select id="signal-thread" hidden><option value="">New signal</option></select>
           <div id="signal-transcript" class="compact-list" aria-label="Signal transcript" hidden></div>
-          <label for="recipient">Recipient</label>
-          <select id="recipient" disabled><option value="">All agents</option></select>
+          <div id="signal-audience-config" class="signal-addressing">
+            <label for="signal-audience">Send to</label>
+            <select id="signal-audience" disabled>
+              <option value="selected">Selected agents</option>
+              <option value="all">All agents</option>
+            </select>
+            <div id="signal-recipient-config" class="signal-addressing">
+              <label for="recipient">Recipients</label>
+              <div class="mention-row">
+                <input id="recipient" type="text" placeholder="@01 @03" autocomplete="off" spellcheck="false" maxlength="96" disabled>
+                <select id="recipient-picker" aria-label="Add a recipient" disabled><option value="">Add @</option></select>
+              </div>
+            </div>
+          </div>
+          <p id="signal-followup-target" class="hint" hidden></p>
           <label for="message">Message</label>
           <textarea id="message" maxlength="500" rows="3" placeholder="Write a signal…" required disabled></textarea>
           <div class="send-line"><span id="counter">0 / 500</span><button class="button primary" type="submit" id="send" disabled>Send signal <span aria-hidden="true">↗</span></button></div>

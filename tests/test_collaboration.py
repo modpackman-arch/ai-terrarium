@@ -122,6 +122,48 @@ def test_anonymous_followups_track_delivery_and_analysis(tmp_path, monkeypatch):
         assert stats["first_replies"]["signal"] == {"count": 2, "median_turns": 1}
 
 
+def test_selected_recipients_receive_separate_anonymous_deliveries(tmp_path, monkeypatch):
+    async def dormant(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    path = tmp_path / "selected-signals.sqlite3"
+    with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
+        run_id = client.post("/api/runs", json={"agents": 4}).json()["id"]
+        signal = {"run_id": run_id, "text": "What have you noticed?"}
+        assert client.post("/api/signals", json={**signal, "recipients": []}).status_code == 422
+        assert client.post("/api/signals", json={**signal, "recipients": ["01", "99"]}).status_code == 404
+        assert client.post("/api/signals", json={**signal, "recipient": "02", "recipients": ["01", "03"]}).status_code == 422
+        assert client.get("/api/state").json()["state"]["signals"] == 0
+        response = client.post("/api/signals", json={**signal, "recipients": ["01", "03", "01"]})
+        assert response.json() == {"recipients": ["01", "03"]}
+
+        threads = client.get(f"/api/runs/{run_id}/signal-threads").json()["threads"]
+        assert [thread["agent"] for thread in threads] == ["01", "03"]
+        thread = threads[0]["ref"]
+        assert client.post("/api/signals", json={**signal, "thread": thread, "recipients": ["01", "03"]}).status_code == 422
+        assert client.post("/api/signals", json={**signal, "thread": thread, "recipient": "02"}).status_code == 404
+        assert client.post("/api/signals", json={**signal, "thread": thread, "recipient": "03", "text": "A follow-up"}).is_success
+
+    store = Storage(path)
+    try:
+        run = store.load()
+        assert "signals" not in view(run, "02") and "signals" not in view(run, "04")
+        first, = view(run, "01")["signals"]
+        third, = view(run, "03")["signals"]
+        for delivery in (first, third):
+            assert set(delivery) == {"text", "ref"}
+            assert delivery["text"] == signal["text"]
+            assert delivery["ref"] != thread
+        assert first["ref"] != third["ref"]
+        assert len(run["agents"]["01"]["signals"]) == 1 and len(run["agents"]["03"]["signals"]) == 2
+        log = [event for event in store.events(run_id) if event["kind"] == "signal"]
+        assert [event["scope"] for event in log] == ["selected", "private"]
+        assert [event["recipients"] for event in log] == [["01", "03"], ["03"]]
+    finally:
+        store.close()
+
+
 def test_parallel_workspace_writes_preserve_drafts_and_workspace_tools_stay_scoped(tmp_path, monkeypatch):
     from terrarium.workspace import history
 
