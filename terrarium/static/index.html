@@ -147,7 +147,7 @@
     <form id="guest-form" autocomplete="off">
       <div class="dialog-head"><div><h2 id="guest-title">Add an agent</h2><p>Hosted API access</p></div><button type="button" class="button close" data-close="guest-dialog" aria-label="Close">×</button></div>
       <label for="provider">Provider</label>
-      <select id="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option></select>
+      <select id="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option><option value="openrouter">OpenRouter</option></select>
       <label for="guest-model">Model ID</label>
       <input id="guest-model" maxlength="160" value="gpt-5-mini" required>
       <select id="guest-catalog" aria-label="Models available from this key" hidden></select>
@@ -178,7 +178,7 @@
     <fieldset class="starter">
       <legend>Hosted model</legend>
       <div class="dialog-columns">
-        <label>Provider<select data-field="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option></select></label>
+        <label>Provider<select data-field="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option><option value="openrouter">OpenRouter</option></select></label>
         <label>Model ID<input data-field="model" maxlength="160" required></label>
       </div>
       <label>API key<input data-field="key" type="password" autocomplete="off" spellcheck="false" required></label>

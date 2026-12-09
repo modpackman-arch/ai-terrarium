@@ -7,6 +7,7 @@ HOSTED_MODELS = {
     "anthropic": "claude-sonnet-4-6",
     "gemini": "gemini-3.5-flash-lite",
     "xai": "grok-4.3",
+    "openrouter": "openai/gpt-5-mini",
 }
 HOSTED_OUTPUT_LIMIT = 800
 
@@ -153,14 +154,23 @@ def provider_connection(provider, key):
         return "https://api.anthropic.com/v1", {"x-api-key": key, "anthropic-version": "2023-06-01"}
     if provider == "gemini":
         return "https://generativelanguage.googleapis.com/v1beta", {"x-goog-api-key": key}
-    endpoint = {"openai": "https://api.openai.com/v1", "xai": "https://api.x.ai/v1"}[provider]
+    endpoint = {
+        "openai": "https://api.openai.com/v1",
+        "xai": "https://api.x.ai/v1",
+        "openrouter": "https://openrouter.ai/api/v1",
+    }[provider]
     return endpoint, {"Authorization": f"Bearer {key}"}
 
 
 async def available_models(http, provider, key):
     endpoint, headers = provider_connection(provider, key)
     if provider != "gemini":
-        params = {"limit": 1000} if provider == "anthropic" else None
+        params = None
+        if provider == "anthropic":
+            params = {"limit": 1000}
+        elif provider == "openrouter":
+            params = {"input_modalities": "text", "output_modalities": "text",
+                      "endpoints": "/api/v1/chat/completions"}
         response = await http.get(endpoint + "/models", headers=headers, params=params)
         response.raise_for_status()
         return sorted({item["id"] for item in response.json()["data"] if isinstance(item.get("id"), str)})
@@ -216,17 +226,30 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
         return await gemini_action(http, endpoint, headers, model, prompt,
                                    schema if wire_mode == "structured" else None, reasoning)
     messages = [{"role": "user", "content": prompt}]
-    if provider in ("openai", "xai") and wire_mode == "chat":
-        response = await http.post(endpoint + "/chat/completions", headers=headers, json={
+    if provider == "openrouter" or (provider in ("openai", "xai") and wire_mode == "chat"):
+        body = {
             "model": model, "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
             ("max_tokens" if provider == "xai" else "max_completion_tokens"): HOSTED_OUTPUT_LIMIT,
-        })
+        }
+        if provider == "openrouter" and wire_mode == "structured":
+            body["response_format"] = {"type": "json_schema",
+                                       "json_schema": {"name": "action", "schema": schema, "strict": True}}
+            body["provider"] = {"require_parameters": True}
+        response = await http.post(endpoint + "/chat/completions", headers=headers, json=body)
         response.raise_for_status()
         data = response.json()
         message = data["choices"][0]["message"]
         usage = data.get("usage") or {}
+        visible_reasoning = ""
+        if reasoning:
+            visible_reasoning = message.get("reasoning") or "\n".join(
+                (item.get("summary") or item.get("text") or "")
+                for item in message.get("reasoning_details") or []
+                if item.get("type") in ("reasoning.summary", "reasoning.text")
+            )
         return message["content"] or "", {
             "input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
+            **trace(visible_reasoning, "Provider reasoning"),
         }
 
     if provider in ("openai", "xai"):

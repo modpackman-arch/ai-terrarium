@@ -37,7 +37,7 @@ REASONS = {
 
 
 class ModelAccess(BaseModel):
-    provider: Literal["openai", "anthropic", "gemini", "xai"]
+    provider: Literal["openai", "anthropic", "gemini", "xai", "openrouter"]
     api_key: SecretStr
 
     def key(self):

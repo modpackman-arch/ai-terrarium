@@ -7,12 +7,14 @@ AI Terrarium is a local observation lab for model-driven agents in a shared 64 Ã
 | Run mode | Starting population | Inference |
 | --- | --- | --- |
 | **Local models** | Up to 10 agents across one or more selected model IDs | A local Ollama or llama.cpp server |
-| **Hosted APIs only** | Up to 12 agents across one or more selected model IDs | OpenAI, Anthropic, Google Gemini, and xAI Grok |
+| **Hosted APIs only** | Up to 12 agents across one or more selected model IDs | OpenAI, Anthropic, Google Gemini, xAI Grok, and OpenRouter |
 | **Scripted demo** | Up to 10 scripted agents | Built-in demonstration |
 
 Create a lineup in **New run**. Each row gives a model ID and number of agents. **Add local model** and **Add model** let you include multiple models in the same run. The local picker can list models installed in Ollama or served by llama.cpp. For a hosted row, enter its key and choose a conversational model ID or use **List available models**. You can mix several models from one provider or use several providers together. **Add agent** can introduce a hosted agent to an active model run if a starting site is free. The total population stays within 12.
 
 **Simultaneous rounds** dispatch several requests from the same world snapshot and apply completed actions in a seeded, shuffled order. Messages and discoveries from that round affect subsequent observations. **One at a time** applies an action before the next agent observes the world. In local mode, **Local requests at once** controls the appâ€™s request count. The inference server controls how many it can process at once.
+
+For OpenRouter, enter your OpenRouter key and choose a text chat model. **List available models** loads model IDs from the OpenRouter catalog. You can also enter an ID such as `openai/gpt-5-mini` directly. OpenRouter routes the agent's observation to the upstream provider that handles the request.
 
 ## What agents can discover
 

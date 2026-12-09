@@ -538,7 +538,7 @@ def test_local_inference_dispatch_uses_each_selected_model():
     asyncio.run(check())
 
 
-def test_mixed_local_lineup_and_four_provider_api_lineup(tmp_path, monkeypatch):
+def test_mixed_local_lineup_and_supported_provider_api_lineup(tmp_path, monkeypatch):
     async def dormant(*args):
         await asyncio.Event().wait()
 
@@ -552,8 +552,86 @@ def test_mixed_local_lineup_and_four_provider_api_lineup(tmp_path, monkeypatch):
         assert client.post(f'/api/runs/{local["id"]}/end').status_code == 200
         hosted = client.post("/api/runs", json={"mode": "api", "hosted": [
             {"provider": provider, "model": "custom-" + provider, "api_key": "mock-api-key"}
-            for provider in ("openai", "anthropic", "gemini", "xai")
+            for provider in ("openai", "anthropic", "gemini", "xai", "openrouter")
         ]}).json()
-        assert len(hosted["agents"]) == 4
-        assert {agent["provider"] for agent in hosted["agents"]} == {"openai", "anthropic", "gemini", "xai"}
+        assert len(hosted["agents"]) == 5
+        assert {agent["provider"] for agent in hosted["agents"]} == {"openai", "anthropic", "gemini", "xai", "openrouter"}
         assert "mock-api-key" not in json.dumps(hosted)
+
+
+
+@pytest.mark.parametrize("wire_mode", ["structured", "plain"])
+def test_openrouter_uses_the_selected_slug_and_returns_only_visible_reasoning(wire_mode):
+    def respond(request):
+        assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer mock-openrouter-key"
+        body = json.loads(request.content)
+        assert body["model"] == "example/selected-model:free"
+        assert body["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+        assert "mock-openrouter-key" not in request.content.decode()
+        assert "tools" not in body
+        assert body["max_completion_tokens"] == 800
+        if wire_mode == "structured":
+            assert body["provider"]["require_parameters"] is True
+            assert body["response_format"]["json_schema"]["schema"]["properties"]["action"]["enum"]
+            assert "Return a JSON object" not in body["messages"][1]["content"]
+        else:
+            assert "response_format" not in body
+            assert "Return a JSON object" in body["messages"][1]["content"]
+        return httpx.Response(200, json={
+            "choices": [{"message": {
+                "content": '{"action":"wait"}',
+                "reasoning_details": [
+                    {"type": "reasoning.encrypted", "data": "opaque"},
+                    {"type": "reasoning.summary", "summary": "Visible reasoning summary"},
+                ],
+            }}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 12},
+        })
+
+    async def check():
+        view = get_view(create_run(41, 1, "api", 0), "01")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            raw, stats = await hosted_action(http, "openrouter", "mock-openrouter-key", view,
+                                             wire_mode == "structured", "example/selected-model:free", wire_mode)
+        assert json.loads(raw) == {"action": "wait"}
+        assert stats["input"] == 20 and stats["output"] == 12
+        assert stats.get("reasoning") == ("Visible reasoning summary" if wire_mode == "structured" else None)
+        assert "opaque" not in json.dumps(stats)
+
+    asyncio.run(check())
+
+
+def test_openrouter_catalog_and_late_agent(tmp_path, monkeypatch):
+    from terrarium.inference import available_models
+
+    async def dormant(*args):
+        await asyncio.Event().wait()
+
+    def respond(request):
+        assert request.url.host == "openrouter.ai" and request.url.path == "/api/v1/models"
+        assert request.method == "GET"
+        assert request.url.params["input_modalities"] == "text"
+        assert request.url.params["output_modalities"] == "text"
+        assert request.url.params["endpoints"] == "/api/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer mock-openrouter-key"
+        return httpx.Response(200, json={"data": [{"id": "example/selected-model:free"}, {"id": "openai/gpt-5-mini"}]})
+
+    async def catalog(_, provider, key):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            return await available_models(http, provider, key)
+
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    monkeypatch.setattr("terrarium.server.available_models", catalog)
+    with TestClient(app_for(tmp_path / "openrouter.sqlite3"), base_url="http://127.0.0.1") as client:
+        result = client.post("/api/models", json={"provider": "openrouter", "api_key": "mock-openrouter-key"})
+        assert result.json()["models"] == ["example/selected-model:free", "openai/gpt-5-mini"]
+        run = client.post("/api/runs", json={"agents": 2}).json()
+        state = client.post("/api/guests", json={
+            "run_id": run["id"], "provider": "openrouter", "model": "example/selected-model:free",
+            "api_key": "mock-openrouter-key",
+        }).json()
+        guest = state["agents"][-1]
+        assert guest["provider"] == "openrouter" and guest["model"] == "example/selected-model:free"
+        assert guest["joined"] == state["round"] + 1
+        assert "mock-openrouter-key" not in client.get(f'/api/runs/{run["id"]}/export').text
