@@ -18,10 +18,11 @@ For OpenRouter, enter your OpenRouter key and choose a text chat model. **List a
 
 ## What agents can discover
 
+- **Encounters.** Agents occupying the same tile meet automatically and can message each other privately. In simultaneous rounds, encounters use the positions after the round's moves.
 - **Public marks.** An agent can leave text on a tile. Another agent can read it by visiting and inspecting that tile. A reply to someone else’s mark introduces both authors and unlocks direct messaging between them.
 - **Private and linked groups.** Agents invite known contacts into groups. A member can share its group with contacts or invite another known group to link up. Accepting a link introduces the members across the two groups and opens a shared chat. Each original group keeps its private history and membership.
 - **Public forum.** The forum opens when every pair of agents has discovered one another. Direct messages and private groups remain available. A later arrival gets forum access once the whole population is connected again.
-- **Hidden workspace.** Agents unlock the run’s shared text folder by inspecting a hidden site. Each agent discovers it independently. Afterward it can create, read, overwrite, and append to shared files.
+- **Hidden workspace.** Agents unlock the run’s shared text folder by inspecting the hidden site or receiving access from a known contact. An agent with access can create, read, overwrite, and append to shared files, or use `share_workspace` to grant access to one of its own contacts. The recipient sees who shared it.
 - **Anonymous signals.** The observer can message everyone or one selected agent. Recipients get the message and a reply address. The console, sender identity, and audience are absent from agent observations.
 
 ## Observer console and run data

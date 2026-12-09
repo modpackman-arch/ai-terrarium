@@ -6,7 +6,7 @@ FILE_LIMIT = 12
 NAME_LIMIT = 24
 FILE_SIZE = 2048
 PAGE_SIZE = 160
-FILE_ACTIONS = {"read_file", "write_file", "append_file"}
+ACTIONS = {"read_file", "write_file", "append_file", "share_workspace"}
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,23}")
 
 
@@ -29,11 +29,17 @@ def page_count(text):
     return (len(text) + PAGE_SIZE - 1) // PAGE_SIZE
 
 
+def share_targets(run, person):
+    return [agent for agent in person["contacts"] if not run["agents"][agent].get("workspace_found")]
+
+
 def available_actions(run, person, text_limit):
     if not person.get("workspace_found"):
         return {}
     files = run.get("files", {})
     actions = {"write_file": {"name": NAME_LIMIT, "text": text_limit}}
+    if targets := share_targets(run, person):
+        actions["share_workspace"] = {"to": targets}
     if files:
         pages = max(page_count(file["text"]) for file in files.values())
         actions["read_file"] = {"name": sorted(files), "page": [str(page) for page in range(1, pages + 1)]}
@@ -47,6 +53,8 @@ def view_for(run, person):
     if not person.get("workspace_found"):
         return None
     view = {"files": sorted(run.get("files", {}))}
+    if shared_by := person.get("workspace_shared_by"):
+        view["shared_by"] = shared_by
     if result := person.get("workspace_result"):
         view["result"] = result.copy()
     return view
@@ -56,7 +64,15 @@ def act(run, agent, person, action):
     if not person.get("workspace_found"):
         return {"kind": "invalid", "agent": agent, "text": "Action unavailable."}
 
-    kind, name = action["action"], action["name"]
+    kind = action["action"]
+    if kind == "share_workspace":
+        recipient = action["to"]
+        if recipient not in share_targets(run, person):
+            return {"kind": "invalid", "agent": agent, "text": "Action unavailable."}
+        run["agents"][recipient].update(workspace_found=True, workspace_shared_by=agent)
+        return {"kind": kind, "agent": agent, "to": recipient}
+
+    name = action["name"]
     files = run.setdefault("files", {})
     current = files.get(name)
     error = None

@@ -197,7 +197,7 @@ def test_local_reasoning_fallback_counts_both_attempts_and_commits_once(tmp_path
         store.close()
 
 
-def test_workspace_unlocks_only_on_individual_inspection_and_shares_files(tmp_path):
+def test_workspace_unlocks_on_individual_inspection_and_shares_files(tmp_path):
     from terrarium.storage import Storage
     from terrarium.workspace import site
 
@@ -248,6 +248,98 @@ def test_workspace_unlocks_only_on_individual_inspection_and_shares_files(tmp_pa
         saved = store.load()
         assert saved["files"]["notes.txt"]["text"] == "first line\n" + "B" * 200
         assert get_view(saved, "02")["folder"]["result"]["page"] == 2
+    finally:
+        store.close()
+
+
+def test_workspace_sharing_grants_access_to_one_known_contact(tmp_path):
+    from terrarium.storage import Storage
+    from terrarium.workspace import site
+    from terrarium.world import contact
+
+    run = create_run(41, 4, "model", time.time())
+    contact(run, "01", "02")
+    contact(run, "02", "03")
+    share = {"action": "share_workspace", "to": "02"}
+    assert action_error(get_view(run, "01")["actions"], share) == "Action unavailable."
+    assert apply(run, "01", share, "unused")["kind"] == "invalid"
+
+    x, y = site(run["seed"])
+    run["agents"]["01"].update(x=x, y=y)
+    apply(run, "01", {"action": "inspect"}, "unused")
+    apply(run, "01", {"action": "write_file", "name": "notes.txt", "text": "Shared notes"}, "unused")
+    assert get_view(run, "01")["actions"]["share_workspace"]["to"] == ["02"]
+    assert "share_workspace" in hosted_schema(get_view(run, "01")["actions"])["properties"]["action"]["enum"]
+    assert apply(run, "01", {**share, "to": "03"}, "unused")["kind"] == "invalid"
+    assert "folder" not in get_view(run, "02")
+
+    granted = apply(run, "01", share, "unused")
+    assert granted == {"kind": "share_workspace", "agent": "01", "to": "02"}
+    assert "share_workspace" not in get_view(run, "01")["actions"]
+    assert apply(run, "01", share, "unused")["kind"] == "invalid"
+    assert get_view(run, "02")["folder"] == {"files": ["notes.txt"], "shared_by": "01"}
+    assert get_view(run, "02")["actions"]["share_workspace"]["to"] == ["03"]
+    assert all("folder" not in get_view(run, agent) for agent in ("03", "04"))
+    apply(run, "02", {"action": "read_file", "name": "notes.txt", "page": "1"}, "unused")
+    assert get_view(run, "02")["folder"]["result"]["text"] == "Shared notes"
+
+    path = tmp_path / "sharing.sqlite3"
+    store = Storage(path)
+    try:
+        store.create(run, granted)
+        saved = store.load()
+        assert get_view(saved, "02")["folder"]["shared_by"] == "01"
+        apply(saved, "02", {**share, "to": "03"}, "unused")
+        assert get_view(saved, "03")["folder"]["shared_by"] == "02"
+        assert "folder" not in get_view(saved, "04")
+    finally:
+        store.close()
+
+
+def test_simultaneous_encounters_resolve_after_movement_and_unlock_the_forum(tmp_path, monkeypatch):
+    from terrarium.server import take_round
+    from terrarium.storage import Storage
+
+    run = create_run(41, 3, "model", time.time(), parallel=True, local_slots=3)
+    agents = list(run["agents"])
+    for x, person in enumerate(run["agents"].values(), 8):
+        person.update(x=x, y=6)
+    views = {}
+
+    async def act(inference, keys, run, agent, view, reasoning):
+        views[run["round"], agent] = view
+        if agent == "01" or (run["round"] == 1 and agent == "02"):
+            return '{"action":"move","direction":"east"}', {}
+        return '{"action":"wait"}', {}
+
+    monkeypatch.setattr("terrarium.server.select_action", act)
+    path = tmp_path / "encounters.sqlite3"
+    store = Storage(path)
+    try:
+        store.create(run, {"kind": "started"})
+        asyncio.run(take_round(store, None, path, {}, run, agents))
+        run = store.load()
+        assert all("direct" not in views[1, agent]["actions"] for agent in agents)
+        assert run["agents"]["01"]["contacts"] == []
+        assert get_view(run, "02")["actions"]["direct"]["to"] == ["03"]
+        assert get_view(run, "03")["messages"] == [
+            {"via": "encounter", "agent": "02", "text": "You met this agent on the same tile."}
+        ]
+        assert "post_public" not in get_view(run, "02")["actions"]
+
+        asyncio.run(take_round(store, None, path, {}, run, agents))
+        run = store.load()
+        encounters = [entry for entry in store.events(run["id"]) if entry["kind"] == "meet"]
+        assert [(entry["agent"], entry["to"]) for entry in encounters] == [
+            ("02", "03"), ("01", "02"), ("01", "03"),
+        ]
+        assert encounters[-1]["board_change"] == "opened"
+        assert all(entry["location"] == [10, 6] for entry in encounters)
+        assert run["turns"] == 6
+        for agent in agents:
+            actions = get_view(run, agent)["actions"]
+            assert set(actions["direct"]["to"]) == set(agents) - {agent}
+            assert "post_public" in actions
     finally:
         store.close()
 

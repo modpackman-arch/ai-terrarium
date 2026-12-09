@@ -1,6 +1,7 @@
 import math
 import random
 import secrets
+from itertools import combinations
 
 from . import social, workspace
 
@@ -229,6 +230,17 @@ def contact(run, first, second):
     return False
 
 
+def tile_encounters(run):
+    encounters = []
+    for (first, a), (second, b) in combinations(run["agents"].items(), 2):
+        if (a["x"], a["y"]) != (b["x"], b["y"]) or not contact(run, first, second):
+            continue
+        for agent, other in ((first, second), (second, first)):
+            add_inbox(run, agent, {"via": "encounter", "agent": other, "text": "You met this agent on the same tile."})
+        encounters.append({"kind": "meet", "agent": first, "to": second, "location": [a["x"], a["y"]]})
+    return encounters
+
+
 def action_error(options, action):
     if not isinstance(action, dict) or not isinstance(action.get("action"), str):
         return "Expected an action object."
@@ -254,7 +266,7 @@ def apply(run, agent, action, ref):
     kind = action["action"]
     if kind in social.GROUP_ACTIONS:
         return social.apply(run, agent, action, ref)
-    if kind in workspace.FILE_ACTIONS:
+    if kind in workspace.ACTIONS:
         return workspace.act(run, agent, person, action)
     text = action.get("text", "").strip()
     event = {"kind": kind, "agent": agent}

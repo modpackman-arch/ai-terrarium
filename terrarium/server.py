@@ -23,7 +23,7 @@ from .storage import MAX_RUN_BYTES, Storage
 from .world import (
     MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS, MAX_SIGNAL, MAX_TURNS, SYSTEM_PROMPT,
     acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, observe,
-    observer_state, remaining_agents, send_signal,
+    observer_state, remaining_agents, send_signal, tile_encounters,
 )
 
 STATIC = Path(__file__).with_name("static")
@@ -247,7 +247,17 @@ def commit_turn(run, keys, agent, decision):
     return {**result, "turn": run["turns"], **decision.metrics}
 
 
+def encounter_events(run):
+    events = [event(turn=run["turns"], **meeting) for meeting in tile_encounters(run)]
+    if events and (change := update_board(run)):
+        events[-1]["board_change"] = change
+    return events
+
+
 async def take_round(store, inference, path, keys, snapshot, agents):
+    # Catch agents that were already on the same tile in a resumed run.
+    if encounters := encounter_events(snapshot):
+        store.save_many(snapshot, encounters)
     local_slots = asyncio.Semaphore(snapshot.get("local_slots", 1))
     decisions = await asyncio.gather(*(
         select_turn(store, inference, path, keys, snapshot, agent, local_slots) for agent in agents
@@ -265,6 +275,8 @@ async def take_round(store, inference, path, keys, snapshot, agents):
             local_results.append(decision)
     if not results:
         return
+    # Resolve movement encounters from the settled round, independent of commit order.
+    results.extend(encounter_events(run))
     if local_results:
         failed = all(result.fault for result in local_results)
         run["errors"] = run["errors"] + 1 if failed else 0

@@ -2,8 +2,8 @@ const el = id => document.getElementById(id);
 const canvas = el("map");
 const background = document.createElement("canvas");
 const palette = ["#9ef2d1", "#f1cd91", "#9dcff9", "#e0aef4", "#f9989b", "#d1e993", "#ffa989", "#aeb5fb", "#9de8ee", "#faafd8", "#eddfba", "#78deaf"];
-const fileActions = new Set(["read_file", "write_file", "append_file"]);
-const socialActions = new Set(["share_group", "invite_group", "accept_group", "bridge_post", "post_public"]);
+const workspaceActions = new Set(["read_file", "write_file", "append_file", "share_workspace"]);
+const socialActions = new Set(["meet", "share_group", "invite_group", "accept_group", "bridge_post", "post_public"]);
 const communication = new Set(["signal", "answer_signal", "mark", "answer_mark", "direct", "create_group", "group_post", "invite", "join_group", "leave_group"]);
 const actionNames = {
   share_group: "Shared a group", invite_group: "Invited another group", accept_group: "Linked two groups",
@@ -225,7 +225,7 @@ function renderWorkspace() {
   const file = files.find(item => item.name === selectedFile) || files[0];
   const found = workspace?.discovered.length || 0;
   el("workspace-meta").textContent = workspace
-    ? (found ? found + (found === 1 ? " agent has found the site" : " agents have found the site") : "Hidden site · Undiscovered")
+    ? (found ? found + (found === 1 ? " agent has access" : " agents have access") : "Hidden site · Undiscovered")
     : "Start a run to see the hidden site.";
   el("file-count").hidden = !workspace;
   el("file-count").textContent = files.length + (files.length === 1 ? " file" : " files");
@@ -256,7 +256,10 @@ function describe(item) {
   }
   if (item.kind === "answer_signal") return "Agent " + item.agent + " · Signal reply";
   if (item.workspace_found) return "Agent " + item.agent + " · Found the workspace";
-  const title = item.contact ? "First contact with Agent " + item.to : actionNames[item.kind] || item.kind.replaceAll("_", " ");
+  let title = actionNames[item.kind] || item.kind.replaceAll("_", " ");
+  if (item.kind === "meet") title = "Met Agent " + item.to + " on the same tile";
+  if (item.contact) title = "First contact with Agent " + item.to;
+  if (item.kind === "share_workspace") title = "Shared the workspace with Agent " + item.to;
   const destination = item.to && item.kind === "direct" ? " → " + item.to : "";
   const board = item.board_change ? " · Public forum " + item.board_change : "";
   return (item.agent ? "Agent " + item.agent + " · " : "") + title + destination + (item.file ? " · " + item.file : "") + board;
@@ -272,7 +275,7 @@ function renderFeed() {
     if (mode === "reasoning") return Boolean(item.reasoning);
     if (mode === "comms") return communication.has(item.kind) || socialActions.has(item.kind);
     if (mode === "social") return socialActions.has(item.kind) || Boolean(item.board_change);
-    if (mode === "workspace") return item.workspace_found || fileActions.has(item.kind) || Boolean(item.file);
+    if (mode === "workspace") return item.workspace_found || workspaceActions.has(item.kind) || Boolean(item.file);
     if (mode === "agent") return selected && (item.agent === selected || item.to === selected || item.recipients?.includes(selected));
     return true;
   }).slice(-75).reverse();
