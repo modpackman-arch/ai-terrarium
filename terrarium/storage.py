@@ -83,6 +83,14 @@ class Storage:
         return [{"seq": row["seq"], **json.loads(row["event"])}
                 for row in self.db.execute(sql + " ORDER BY seq", params)]
 
+    def analysis_events(self, run_id):
+        rows = self.db.execute("""
+            SELECT event FROM events WHERE run_id=? AND
+            (json_extract(event, '$.kind') IN ('observation', 'signal') OR json_type(event, '$.turn') IS NOT NULL)
+            ORDER BY seq
+        """, (run_id,))
+        return (json.loads(row["event"]) for row in rows)
+
     def events(self, run_id, after=0, limit=100, last=False):
         order = "DESC" if last else "ASC"
         rows = self.db.execute(

@@ -87,6 +87,9 @@
       <section class="panel signal-console">
         <div class="panel-head"><div><h2>Signals</h2><p>Send an anonymous message into the habitat.</p></div><span aria-hidden="true" class="signal-icon">◌</span></div>
         <form id="signal">
+          <label id="signal-thread-label" for="signal-thread" hidden>Conversation</label>
+          <select id="signal-thread" hidden><option value="">New signal</option></select>
+          <div id="signal-transcript" class="compact-list" aria-label="Signal transcript" hidden></div>
           <label for="recipient">Recipient</label>
           <select id="recipient" disabled><option value="">All agents</option></select>
           <label for="message">Message</label>
@@ -103,8 +106,17 @@
         <div id="workspace-files" class="workspace-files" hidden></div>
         <div class="workspace-document" id="workspace-document" hidden>
           <div class="document-meta"><strong id="file-name"></strong><span id="file-author"></span></div>
+          <div class="revision-control">
+            <label for="file-revisions">Revision</label>
+            <select id="file-revisions"></select>
+          </div>
           <pre id="file-text"></pre>
+          <div id="file-comments" class="compact-list" hidden></div>
         </div>
+        <details class="board-view" id="work-board" hidden>
+          <summary>Work board</summary>
+          <div id="work-list" class="compact-list"></div>
+        </details>
       </section>
       </div>
     </div>
@@ -117,6 +129,10 @@
       <select id="saved-runs" disabled></select>
       <p id="logs-status" role="status" class="hint"></p>
       <a id="export" class="button primary wide" hidden>Export JSONL <span aria-hidden="true">↓</span></a>
+      <label for="compare-run">Compare with</label>
+      <select id="compare-run" disabled><option value="">No comparison</option></select>
+      <button id="load-analysis" class="button secondary" type="button" disabled>View analysis</button>
+      <div id="run-analysis" class="analysis-results" aria-live="polite"></div>
     </form>
   </dialog>
 

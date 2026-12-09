@@ -3,7 +3,7 @@ import random
 import secrets
 from itertools import combinations
 
-from . import social, workspace
+from . import messages, social, workspace
 from .habitat import HEIGHT, WIDTH, dimensions
 
 DEFAULT_SEED = 41
@@ -18,6 +18,8 @@ ACTION_HELP = {
     "remember": "Save a note for later.",
     "answer_mark": "Reply to a mark you found.",
     "direct": "Send a private message to a contact.",
+    "say_nearby": "Speak toward someone nearby.",
+    "reply_message": "Reply to a received message in its original channel.",
     "create_group": "Create a private group with the chosen name.",
     "group_post": "Send a message to your group.",
     "leave_group": "Leave a group you belong to.",
@@ -33,10 +35,23 @@ ACTION_HELP = {
     "write_file": "Create or replace a shared text file.",
     "read_file": "Read one page of a shared text file.",
     "append_file": "Add text to an existing shared file.",
+    "read_revision": "Read a page of a saved revision or draft.",
+    "list_revisions": "Browse a file's revision history.",
+    "comment_revision": "Leave feedback on a particular revision.",
+    "merge_draft": "Resolve a draft by writing the combined file text.",
+    "watch_file": "Follow updates to a file.",
+    "unwatch_file": "Stop following a file.",
+    "propose_work": "Post a suggestion on the work board.",
+    "volunteer": "Volunteer to help with a proposal.",
+    "request_review": "Ask for feedback on work you are leading.",
+    "review_work": "Leave feedback on work awaiting review.",
+    "offer_handoff": "Offer the lead to a contact who volunteered.",
+    "accept_handoff": "Accept the offered responsibility.",
+    "decline_handoff": "Decline the offered responsibility.",
+    "finish_work": "Mark the work you lead as finished.",
 }
 DIRECTIONS = {"north": (0, -1), "east": (1, 0), "south": (0, 1), "west": (-1, 0)}
 MAX_NOTES = 24
-MAX_INBOX = 32
 MAX_FIELD = 240
 MARK_PREVIEW_CHARS = 512
 MARK_ACTIONS = {"mark", "answer_mark"}
@@ -167,6 +182,10 @@ def choices(run, agent):
         options["direct"] = {"to": contacts, "text": MAX_FIELD}
         if sum(len(g["members"]) for g in run["groups"].values()) < 120 and len(run["groups"]) < 24:
             options["create_group"] = {"text": 48}
+    if nearby := nearby_destinations(run, agent):
+        options["say_nearby"] = {"direction": list(nearby), "text": MAX_FIELD}
+    if replies := [item["ref"] for item in messages.visible(run, agent) if item.get("ref") and item["from"] != agent]:
+        options["reply_message"] = {"reply_to": replies, "text": MAX_FIELD}
     if groups:
         options["group_post"] = {"group": groups, "text": MAX_FIELD}
         options["leave_group"] = {"group": groups}
@@ -178,7 +197,7 @@ def choices(run, agent):
     if signals:
         options["answer_signal"] = {"to": signals, "text": MAX_FIELD}
     options.update(social.actions_for(run, agent, groups, MAX_FIELD))
-    options.update(workspace.available_actions(run, person, MAX_FIELD))
+    options.update(workspace.available_actions(run, agent, MAX_FIELD))
     return options
 
 
@@ -192,7 +211,22 @@ def group_view(run, agent):
 def visible_signals(person):
     seen = [signal for signal in person["signals"] if signal["seen"]]
     pending = next((signal for signal in person["signals"] if not signal["seen"]), None)
-    return seen[-1:] + ([pending] if pending else [])
+    unanswered = next((signal for signal in seen if not signal.get("replies")), None)
+    latest = seen[-1:] if seen and seen[-1] is not unanswered else []
+    return ([unanswered] if unanswered else []) + latest + ([pending] if pending else [])
+
+
+def signal_view(person, signal):
+    view = {"ref": signal["ref"], "text": signal["text"]}
+    thread = [item for item in person["signals"] if item["thread"] == signal["thread"]]
+    previous = next((item for item in reversed(thread) if item["ref"] == signal.get("previous")), None)
+    if previous:
+        view["thread"] = thread[0]["ref"]
+        context = {"earlier": previous["text"]}
+        if previous.get("replies"):
+            context["your_reply"] = previous["replies"][-1]["text"]
+        view["context"] = context
+    return view
 
 
 def mark_preview(item):
@@ -202,7 +236,7 @@ def mark_preview(item):
     return {**item, "text": text[:MARK_PREVIEW_CHARS], "truncated": True}
 
 
-def nearby_agents(run, agent):
+def local_sight(run, agent):
     radius = run.get("vision_radius", 0)
     if not radius:
         return []
@@ -216,24 +250,34 @@ def nearby_agents(run, agent):
         if max(abs(dx), abs(dy)) <= radius:
             vertical = "north" if dy < 0 else "south" if dy > 0 else ""
             horizontal = "west" if dx < 0 else "east" if dx > 0 else ""
-            entry = {"offset_from_you": [dx, dy], "direction": vertical + horizontal or "here"}
-            if other in person["contacts"]:
-                entry["id"] = other
-            nearby.append(entry)
+            nearby.append((other, [dx, dy], vertical + horizontal or "here"))
     return nearby
+
+
+def nearby_destinations(run, agent):
+    directions = {}
+    for other, _, direction in local_sight(run, agent):
+        directions.setdefault(direction, []).append(other)
+    return directions
+
+
+def nearby_agents(run, agent):
+    contacts = run["agents"][agent]["contacts"]
+    return [
+        {"offset_from_you": offset, "direction": direction, **({"id": other} if other in contacts else {})}
+        for other, offset, direction in local_sight(run, agent)
+    ]
 
 
 def observe(run, agent, options):
     person = run["agents"][agent]
     origin_x, origin_y = person["origin"]
     x, y = person["x"], person["y"]
-    inbox = [
-        mark_preview(item) if item.get("via") == "mark" else item for item, group in person["inbox"]
-        if not group or agent in run["groups"][group]["members"]
-    ]
+    inbox = [messages.agent_view(run, agent, item) for item in messages.visible(run, agent)]
+    inbox = [mark_preview(item) if item.get("via") == "mark" else item for item in inbox]
     # Signal records are stored separately, so other activity cannot crowd out a
     # message before an agent's next observation.
-    signals = [{key: signal[key] for key in ("ref", "text")} for signal in visible_signals(person)]
+    signals = [signal_view(person, signal) for signal in visible_signals(person)]
     view = {
         "location": [x - origin_x, y - origin_y],
         "terrain": ground(run["seed"], x, y) if [x, y] != person["origin"] else "meadow",
@@ -243,7 +287,7 @@ def observe(run, agent, options):
     marks = [mark_preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
         ("nearby_agents", nearby_agents(run, agent)), ("marks", marks),
-        ("memory", person["notes"][-6:]), ("messages", inbox[-6:]),
+        ("memory", person["notes"][-6:]), ("messages", inbox), ("receipts", person.get("receipts", [])),
         ("groups", group_view(run, agent)), ("signals", signals),
     ):
         if value:
@@ -251,33 +295,37 @@ def observe(run, agent, options):
     for key, entries in social.observe(run, agent).items():
         if entries or key == "public_board" and "post_public" in options:
             view[key] = entries
-    if folder := workspace.view_for(run, person):
+    if folder := workspace.view_for(run, agent, person):
         view["folder"] = folder
     return view
 
 
 def add_inbox(run, agent, item, group=None):
-    inbox = run["agents"][agent]["inbox"]
-    inbox.append((item, group))
-    del inbox[:-MAX_INBOX]
+    messages.add_inbox(run, agent, item, group)
 
 
-def send_signal(run, text, ref, target=None):
+def send_signal(run, text, ref, target=None, thread=None):
     recipients = [target] if target else list(run["agents"])
     for agent in recipients:
-        run["agents"][agent]["signals"].append({
-            "ref": secrets.token_hex(5), "thread": ref, "text": text, "seen": False,
-        })
+        signals = run["agents"][agent]["signals"]
+        previous = next((item for item in reversed(signals) if item["thread"] == thread), None)
+        entry = {"ref": secrets.token_hex(5), "thread": thread or ref, "text": text, "seen": False,
+                 "sent_turn": run["turns"], "source": ref}
+        if previous:
+            entry["previous"] = previous["ref"]
+        signals.append(entry)
     run["signal_count"] += 1
-    return {"kind": "signal", "ref": ref, "text": text, "recipients": recipients,
-            "scope": "private" if target else "all"}
+    return {"kind": "signal", "ref": ref, "thread": thread or ref, "text": text, "recipients": recipients,
+            "scope": "private" if target else "all", "turn": run["turns"],
+            "deliveries": {agent: run["agents"][agent]["signals"][-1]["ref"] for agent in recipients}}
 
 
-def acknowledge_signals(run, agent, view):
+def acknowledge_signals(run, agent, view, attempt=None):
     delivered = {signal["ref"] for signal in view.get("signals", [])}
     for signal in run["agents"][agent]["signals"]:
-        if signal["ref"] in delivered:
+        if signal["ref"] in delivered and not signal["seen"]:
             signal["seen"] = True
+            signal["seen_attempt"] = attempt
 
 
 def add_mark(run, agent, text, ref):
@@ -328,13 +376,20 @@ def action_error(options, action):
     return None
 
 
-def apply(run, agent, action, ref):
+def apply(run, agent, action, ref, *, nearby=None, file_bases=None):
     person = run["agents"][agent]
     kind = action["action"]
     if kind in social.GROUP_ACTIONS:
         return social.apply(run, agent, action, ref)
     if kind in workspace.ACTIONS:
-        return workspace.act(run, agent, person, action)
+        return workspace.act(run, agent, person, action, ref, file_bases)
+    if kind in ("say_nearby", "reply_message"):
+        if nearby is None:
+            nearby = nearby_destinations(run, agent)
+        if kind == "reply_message":
+            return messages.respond(run, agent, action, ref, nearby)
+        return messages.publish(run, agent, kind, ref, action["text"].strip(),
+                                nearby=nearby.get(action["direction"], ()))
     text = action.get("text", "")
     if kind not in MARK_ACTIONS:
         text = text.strip()
@@ -359,24 +414,26 @@ def apply(run, agent, action, ref):
         add_mark(run, agent, text, ref)
         event["ref"] = ref
         if kind == "answer_mark":
+            event["reply_to"] = action["to"]
             other = run["marks"][action["to"]]["author"]
             event["to"] = other
             if agent != other:
                 event["contact"] = contact(run, agent, other)
                 add_inbox(run, other, {"from": agent, "text": text, "via": "mark"})
                 add_inbox(run, agent, {"from": other, "text": run["marks"][action["to"]]["text"], "via": "mark"})
+                messages.receipt(run, agent, "Mark reply delivered.")
     elif kind == "remember":
         person["notes"].append(text)
         del person["notes"][:-MAX_NOTES]
     elif kind == "direct":
-        other = action["to"]
-        event["to"] = other
-        add_inbox(run, other, {"from": agent, "text": text})
-        add_inbox(run, agent, {"to": other, "text": text})
+        return messages.publish(run, agent, kind, ref, text, to=action["to"])
     elif kind == "answer_signal":
         signal = next(signal for signal in person["signals"] if signal["ref"] == action["to"])
         event["ref"] = signal["thread"]
+        event["reply_to"] = signal["ref"]
         event["quoted"] = signal["text"]
+        signal.setdefault("replies", []).append({"text": text, "turn": run["turns"] + 1})
+        messages.receipt(run, agent, "Signal reply delivered.")
     elif kind == "create_group":
         run["groups"][ref] = {"name": text, "members": [agent], "invited": []}
         event["group"] = ref
@@ -388,17 +445,22 @@ def apply(run, agent, action, ref):
             group["invited"].remove(agent)
             group["members"].append(agent)
             social.contacts_for_group(run, key)
+            inviter = group.get("inviters", {}).pop(agent, None)
+            if inviter:
+                messages.receipt(run, inviter, f"Agent {agent} accepted your invitation to {group['name']}.")
         elif kind == "leave_group":
             group["members"].remove(agent)
             person["inbox"] = [(item, g) for item, g in person["inbox"] if g != key]
         elif kind == "invite":
             other = action["to"]
             event["to"] = other
-            if other not in group["members"] and other not in group["invited"]:
-                group["invited"].append(other)
+            if other in group["members"] or other in group["invited"]:
+                return {"kind": "invalid", "agent": agent, "text": "That contact has already joined or received an invitation."}
+            group["invited"].append(other)
+            group.setdefault("inviters", {})[other] = agent
+            messages.receipt(run, agent, "Group invitation sent.")
         else:
-            for member in group["members"]:
-                add_inbox(run, member, {"group": key, "from": agent, "text": text}, key)
+            return messages.publish(run, agent, kind, ref, text, group=key)
     return event
 
 

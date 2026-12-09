@@ -16,31 +16,52 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def remove_reference(view, action, field, ref):
+    refs = view["actions"].get(action, {}).get(field, [])
+    if ref in refs:
+        refs.remove(ref)
+        if not refs:
+            del view["actions"][action]
+            view.get("action_help", {}).pop(action, None)
+
+
+def shorten_workspace(view):
+    folder = view.get("folder", {})
+    for key, field in (("work", "task"), ("revisions", "revision"), ("watched_updates", None)):
+        entries = folder.get(key, [])
+        if len(entries) > 1:
+            removed = entries.pop(0)
+            if field:
+                for action in list(view["actions"]):
+                    remove_reference(view, action, field, removed["ref"])
+            return True
+    result = folder.get("result", {})
+    if result.get("text"):
+        result["text"] = result["text"][:-32]
+        result["truncated"] = True
+        return True
+    return False
+
+
 def model_view(view, system_prompt=SYSTEM_PROMPT):
     # Leave space for the template and completion, including for Unicode text.
     budget = 3520 - max(0, len(system_prompt.encode()) - len(SYSTEM_PROMPT))
     while len(encode(view).encode()) > budget:
-        for key in ("memory", "messages", "marks", "public_board", "group_links", "shared_groups", "group_invitations", "signals", "groups"):
+        for key in ("memory", "messages", "marks", "receipts", "public_board", "group_links",
+                    "shared_groups", "group_invitations", "signals", "groups"):
             entries = view.get(key, [])
-            if len(entries) > (1 if key in ("signals", "groups") else 0):
+            if len(entries) > (1 if key in ("signals", "groups", "messages") else 0):
                 removed = entries.pop(0)
                 if not entries:
                     del view[key]
                 if key in ("marks", "signals"):
                     kind = "answer_mark" if key == "marks" else "answer_signal"
-                    refs = view["actions"][kind]["to"]
-                    refs.remove(removed["ref"])
-                    if not refs:
-                        del view["actions"][kind]
-                        view.get("action_help", {}).pop(kind, None)
+                    remove_reference(view, kind, "to", removed["ref"])
+                elif key == "messages" and removed.get("ref"):
+                    remove_reference(view, "reply_message", "reply_to", removed["ref"])
                 break
         else:
-            result = view.get("folder", {}).get("result", {})
-            if result.get("text"):
-                # Keep the page reference even if the model has a crowded view.
-                result["text"] = result["text"][:max(0, len(result["text"]) - 32)]
-                result["truncated"] = True
-            else:
+            if not shorten_workspace(view):
                 break
     return view
 
@@ -115,9 +136,10 @@ class Inference:
 
 def demo_action(view, person, width, height):
     options = view["actions"]
-    if any(not signal["seen"] for signal in person["signals"]) and "answer_signal" in options:
-        return {"action": "answer_signal", "to": options["answer_signal"]["to"][-1],
-                "text": "I received the signal. What produced it?"}
+    answerable = options.get("answer_signal", {}).get("to", [])
+    for signal in reversed(person["signals"]):
+        if signal["ref"] in answerable and not signal.get("replies"):
+            return {"action": "answer_signal", "to": signal["ref"], "text": "I received the signal. What produced it?"}
     if folder := view.get("folder"):
         name = "survey.txt"
         if name not in folder["files"]:

@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 
+from . import analysis, messages, workspace
 from .habitat import HEIGHT, MAX_SIDE, MIN_HEIGHT, MIN_WIDTH, WIDTH, dimensions
 from .inference import HOSTED_MODELS, Inference, available_models, demo_action, encode, hosted_action, model_view
 from .social import update_board
@@ -24,7 +25,7 @@ from .storage import MAX_RUN_BYTES, Storage
 from .world import (
     MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS, MAX_SIGNAL, MAX_TURNS, SYSTEM_PROMPT,
     acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, observe,
-    observer_state, remaining_agents, send_signal, tile_encounters,
+    nearby_destinations, observer_state, remaining_agents, send_signal, tile_encounters,
 )
 
 STATIC = Path(__file__).with_name("static")
@@ -91,6 +92,7 @@ class Signal(BaseModel):
     run_id: int
     text: str = Field(min_length=1, max_length=MAX_SIGNAL)
     recipient: str | None = None
+    thread: str | None = Field(None, min_length=1, max_length=32)
 
 
 class Guest(HostedConfig):
@@ -156,6 +158,8 @@ class Decision:
     view: dict = field(default_factory=dict)
     action: object = None
     attempt: int | None = None
+    nearby: dict = field(default_factory=dict)
+    file_bases: dict = field(default_factory=dict)
     fault: str | None = None
     status: int | None = None
     offline: bool = False
@@ -194,6 +198,8 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
         if provider:
             person["calls"] += 1
         identity = {"agent": agent, "round": run["round"], "attempt": run["attempts"]}
+        acknowledge_signals(run, agent, view, identity["attempt"])
+        messages.acknowledge(person, view)
         store.save(run, event("observation", **identity,
                               system=system_prompt, view=view, reasoning_requested=reasoning, provider=provider,
                               model=person.get("model"), mode=person.get("wire_mode", "structured") if provider else None))
@@ -247,7 +253,8 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
                                       text="No valid action in the thinking pass. Retrying for an action."))
             reasoning = False
             continue
-        return Decision(view=view, action=action, attempt=identity["attempt"], key=key)
+        return Decision(view=view, action=action, attempt=identity["attempt"], key=key,
+                        nearby=nearby_destinations(snapshot, agent), file_bases=workspace.heads(snapshot))
     return None
 
 
@@ -264,13 +271,19 @@ def commit_turn(run, keys, agent, decision):
         result = event("error", agent=agent, text=decision.fault)
     else:
         error = action_error(decision.view["actions"], decision.action)
-        if not error:
+        if not error and decision.action["action"] not in {
+            "say_nearby", "reply_message", "write_file", "append_file", "read_revision", "comment_revision", "merge_draft",
+        }:
             error = action_error(choices(run, agent), decision.action)
         result = (event("invalid", agent=agent, text=error) if error else
-                  event(**apply(run, agent, decision.action, secrets.token_hex(5))))
+                  event(**apply(run, agent, decision.action, secrets.token_hex(5), nearby=decision.nearby,
+                                file_bases=decision.file_bases)))
+        chosen = decision.action.get("action") if isinstance(decision.action, dict) else None
+        if (result["kind"] == "invalid" and isinstance(chosen, str) and chosen in decision.view["actions"]
+                and chosen in messages.MESSAGE_ACTIONS | {"invite", "invite_group", "answer_signal"}):
+            messages.receipt(run, agent, result["text"])
         if change := update_board(run):
             result["board_change"] = change
-        acknowledge_signals(run, agent, decision.view)
     advance(run, agent, result["kind"])
     if decision.attempt is not None:
         result["attempt"] = decision.attempt
@@ -493,9 +506,49 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             raise HTTPException(404, "That agent is unavailable.")
         if run["signal_count"] >= MAX_SIGNALS:
             raise HTTPException(409, "This run has reached its signal limit.")
-        details = send_signal(run, message, secrets.token_hex(5), data.recipient)
+        if data.thread and (not data.recipient or not any(item["thread"] == data.thread
+                             for item in run["agents"][data.recipient]["signals"])):
+            raise HTTPException(404, "That signal thread is unavailable for this recipient.")
+        details = send_signal(run, message, secrets.token_hex(5), data.recipient, data.thread)
         storage().save(run, event(**details))
         return {"recipients": details["recipients"]}
+
+    @app.get("/api/runs/{run_id}/signal-threads")
+    async def signal_threads(run_id: int, recipient: str | None = None, ref: str | None = None):
+        run = storage().load(run_id)
+        if not run:
+            raise HTTPException(404, "Run unavailable.")
+        threads = {}
+        for agent, person in run["agents"].items():
+            for item in person["signals"]:
+                key = (agent, item["thread"])
+                thread = threads.setdefault(key, {"agent": agent, "ref": item["thread"], "messages": []})
+                thread["messages"].append({
+                    "text": item["text"], "ref": item["ref"], "seen": item["seen"],
+                    "sent_turn": item.get("sent_turn"), "replies": item.get("replies", []),
+                })
+        if ref:
+            thread = threads.get((recipient, ref))
+            if thread is None:
+                raise HTTPException(404, "Signal thread unavailable.")
+            return {"thread": thread}
+        return {"threads": [
+            {"agent": thread["agent"], "ref": thread["ref"], "label": thread["messages"][0]["text"][:50]}
+            for thread in threads.values()
+        ]}
+
+    @app.get("/api/runs/{run_id}/workspace-history")
+    async def file_history(run_id: int, file: str):
+        run = storage().load(run_id)
+        if not run or file not in run.get("files", {}):
+            raise HTTPException(404, "File unavailable.")
+        return workspace.history(run, file)
+
+    @app.get("/api/runs/{run_id}/analysis")
+    async def run_analysis(run_id: int):
+        if not storage().load(run_id):
+            raise HTTPException(404, "Run unavailable.")
+        return analysis.summarize(storage().analysis_events(run_id))
 
     async def local_catalog():
         try:

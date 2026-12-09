@@ -1,4 +1,5 @@
 from itertools import combinations
+from . import messages
 
 GROUP_ACTIONS = {"share_group", "invite_group", "accept_group", "bridge_post", "post_public"}
 MAX_LINKS = 24
@@ -101,11 +102,6 @@ def update_board(run):
     return None
 
 
-def append_post(channel, agent, text):
-    channel["posts"].append({"from": agent, "text": text})
-    del channel["posts"][:-24]
-
-
 def apply(run, agent, action, ref):
     kind = action["action"]
     event = {"kind": kind, "agent": agent}
@@ -121,19 +117,17 @@ def apply(run, agent, action, ref):
         if (source == target or any({i["source"], i["target"]} == groups for i in invites.values())
                 or any(set(link["groups"]) == groups for link in links.values())):
             return {"kind": "invalid", "agent": agent, "text": "Those groups already have a link or invitation."}
-        invites[ref] = {"source": source, "target": target}
+        invites[ref] = {"source": source, "target": target, "by": agent}
         event.update(group=source, target_group=target, invitation=ref)
+        messages.receipt(run, agent, "Group-link invitation sent.")
     elif kind == "accept_group":
         invite = run["group_invites"].pop(action["invitation"])
         groups = [invite["source"], invite["target"]]
         run.setdefault("group_links", {})[ref] = {"groups": groups, "posts": []}
         introduce(run, run["groups"][groups[0]]["members"] + run["groups"][groups[1]]["members"])
+        if invite.get("by"):
+            messages.receipt(run, invite["by"], "Your group-link invitation was accepted.")
         event.update(groups=groups, link=ref)
-    elif kind == "bridge_post":
-        key = action["link"]
-        event.update(link=key, text=action["text"].strip())
-        append_post(run["group_links"][key], agent, event["text"])
     else:
-        event["text"] = action["text"].strip()
-        append_post(run["board"], agent, event["text"])
+        return messages.publish(run, agent, kind, ref, action["text"].strip(), link=action.get("link"))
     return event

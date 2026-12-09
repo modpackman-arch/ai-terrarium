@@ -479,7 +479,8 @@ def test_workspace_sharing_grants_access_to_one_known_contact(tmp_path):
     assert granted == {"kind": "share_workspace", "agent": "01", "to": "02"}
     assert "share_workspace" not in get_view(run, "01")["actions"]
     assert apply(run, "01", share, "unused")["kind"] == "invalid"
-    assert get_view(run, "02")["folder"] == {"files": ["notes.txt"], "shared_by": "01"}
+    folder = get_view(run, "02")["folder"]
+    assert folder["files"] == ["notes.txt"] and folder["shared_by"] == "01"
     assert get_view(run, "02")["actions"]["share_workspace"]["to"] == ["03"]
     assert all("folder" not in get_view(run, agent) for agent in ("03", "04"))
     apply(run, "02", {"action": "read_file", "name": "notes.txt", "page": "1"}, "unused")

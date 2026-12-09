@@ -2,13 +2,20 @@ const el = id => document.getElementById(id);
 const canvas = el("map");
 const background = document.createElement("canvas");
 const palette = ["#9ef2d1", "#f1cd91", "#9dcff9", "#e0aef4", "#f9989b", "#d1e993", "#ffa989", "#aeb5fb", "#9de8ee", "#faafd8", "#eddfba", "#78deaf"];
-const workspaceActions = new Set(["read_file", "write_file", "append_file", "share_workspace"]);
+const workActions = ["propose_work", "volunteer", "request_review", "review_work", "offer_handoff", "accept_handoff", "decline_handoff", "finish_work"];
+const workspaceActions = new Set(["read_file", "write_file", "append_file", "share_workspace", "read_revision", "list_revisions",
+  "comment_revision", "merge_draft", "workspace_conflict", "watch_file", "unwatch_file", ...workActions]);
 const socialActions = new Set(["meet", "share_group", "invite_group", "accept_group", "bridge_post", "post_public"]);
-const communication = new Set(["signal", "answer_signal", "mark", "answer_mark", "direct", "create_group", "group_post", "invite", "join_group", "leave_group"]);
+const communication = new Set(["signal", "answer_signal", "mark", "answer_mark", "direct", "say_nearby", "create_group", "group_post", "invite", "join_group", "leave_group"]);
 const actionNames = {
   share_group: "Shared a group", invite_group: "Invited another group", accept_group: "Linked two groups",
   bridge_post: "Linked group message", post_public: "Public forum post",
   read_file: "Read a file", write_file: "Saved a file", append_file: "Appended to a file",
+  say_nearby: "Spoke nearby", workspace_conflict: "Saved a conflicting edit as a draft",
+  read_revision: "Read a revision", comment_revision: "Commented on a revision", merge_draft: "Merged a draft",
+  list_revisions: "Browsed revision history",
+  propose_work: "Proposed work", request_review: "Requested a review", review_work: "Reviewed work",
+  offer_handoff: "Offered a handoff", accept_handoff: "Accepted a handoff", decline_handoff: "Declined a handoff",
   move: "Exploring", mark: "Left a mark", answer_mark: "Replied to a mark", direct: "Private message",
   model_response: "Model response",
   remember: "Saved a memory", answer_signal: "Signal reply", inspect: "Inspected a tile", wait: "Waiting",
@@ -26,6 +33,11 @@ let agentList = "";
 let rosterKey = "";
 let workspaceKey = "";
 let selectedFile = null;
+let versionKey = "";
+let fileHistory = null;
+let signalRequest = 0;
+let threadRequest = 0;
+let analysisRequest = 0;
 let channelKey = "";
 let channelRequest = 0;
 const providerNames = {openai: "OpenAI", anthropic: "Anthropic", gemini: "Google Gemini", xai: "xAI Grok", openrouter: "OpenRouter"};
@@ -248,7 +260,110 @@ function renderWorkspace() {
   el("workspace-document").hidden = !file;
   el("file-name").textContent = file?.name || "";
   el("file-author").textContent = file ? "Last edit by Agent " + file.writer : "";
-  el("file-text").textContent = file?.text || "";
+  if (file) renderFileHistory(file);
+  const work = workspace?.work || [];
+  el("work-board").hidden = !found;
+  el("work-list").replaceChildren(...(work.length ? work.map(task => {
+    const entry = node("article");
+    entry.append(node("strong", task.state + " · Agent " + task.author), node("p", task.text));
+    if (task.lead) entry.append(node("small", "Lead " + task.lead + " · Volunteers " + task.volunteers.join(", ")));
+    if (task.offer) entry.append(node("p", "Handoff offered to Agent " + task.offer));
+    if (task.request) entry.append(node("p", "Review request · " + task.request));
+    if (task.latest_review) entry.append(node("p", "Review from Agent " + task.latest_review.from + " · " + task.latest_review.text));
+    return entry;
+  }) : [node("p", "No proposals yet.", "empty")]));
+}
+
+function renderRevision() {
+  const revision = fileHistory?.revisions.find(item => item.ref === el("file-revisions").value);
+  if (!revision) return;
+  el("file-text").textContent = revision.text;
+  el("file-author").textContent = "Edited by Agent " + revision.writer;
+  const comments = revision.comments || [];
+  el("file-comments").hidden = !comments.length;
+  el("file-comments").replaceChildren(...comments.map(comment => {
+    const entry = node("article");
+    entry.append(node("strong", "Agent " + comment.from), node("p", comment.text));
+    return entry;
+  }));
+}
+
+async function renderFileHistory(file) {
+  const id = state.id;
+  const key = JSON.stringify([id, file.name, file.revision, file.revisions, file.drafts, file.comments]);
+  if (key === versionKey) {
+    renderRevision();
+    return;
+  }
+  const picker = el("file-revisions");
+  const previous = picker.value === fileHistory?.current ? null : picker.value;
+  fileHistory = null;
+  versionKey = key;
+  picker.disabled = true;
+  el("file-text").textContent = file.text;
+  el("file-comments").hidden = true;
+  try {
+    const history = await api("/api/runs/" + id + "/workspace-history?" + new URLSearchParams({file: file.name}));
+    if (key !== versionKey || id !== state.id) return;
+    fileHistory = history;
+    picker.replaceChildren(...history.revisions.map(item => new Option(
+      (item.ref === history.current ? "Current" : item.draft ? "Draft" : item.merged ? "Merged draft" : "Revision")
+      + " · Agent " + item.writer + " · " + item.ref, item.ref,
+    )));
+    picker.value = history.revisions.some(item => item.ref === previous) ? previous : history.current;
+    picker.disabled = false;
+    renderRevision();
+  } catch (error) {
+    if (key === versionKey && id === state.id) el("file-author").textContent = error.message;
+  }
+}
+
+async function loadSignalThreads() {
+  const id = state.id;
+  const request = ++signalRequest;
+  const picker = el("signal-thread");
+  const before = picker.value;
+  try {
+    const {threads} = await api("/api/runs/" + id + "/signal-threads");
+    if (request !== signalRequest || id !== state.id) return;
+    picker.replaceChildren(new Option("New signal", ""), ...threads.map(thread =>
+      new Option("Agent " + thread.agent + " · " + thread.label, thread.agent + "/" + thread.ref)));
+    if ([...picker.options].some(option => option.value === before)) picker.value = before;
+    picker.hidden = el("signal-thread-label").hidden = !threads.length;
+    renderSignalThread();
+  } catch (error) {
+    if (request === signalRequest && id === state.id) el("signal-status").textContent = error.message;
+  }
+}
+
+async function renderSignalThread() {
+  const id = state.id;
+  const request = ++threadRequest;
+  const [recipient, ref] = el("signal-thread").value.split("/");
+  const transcript = el("signal-transcript");
+  transcript.hidden = !ref;
+  el("recipient").disabled = Boolean(ref) || !["running", "paused"].includes(state.status);
+  el("send").firstChild.textContent = ref ? "Send follow-up " : "Send signal ";
+  if (!ref) {
+    transcript.replaceChildren();
+    return;
+  }
+  el("recipient").value = recipient;
+  try {
+    const {thread} = await api("/api/runs/" + id + "/signal-threads?" + new URLSearchParams({recipient, ref}));
+    if (request !== threadRequest || id !== state.id) return;
+    transcript.replaceChildren(...thread.messages.map(message => {
+      const entry = node("article");
+      const status = message.replies.length ? "Replied" : message.seen ? "Included in observation" : "Delivered";
+      entry.append(node("strong", status), node("p", message.text));
+      for (const reply of message.replies) {
+        entry.append(node("small", "Agent " + thread.agent + " · Turn " + reply.turn), node("p", reply.text));
+      }
+      return entry;
+    }));
+  } catch (error) {
+    if (request === threadRequest && id === state.id) transcript.replaceChildren(node("p", error.message, "empty"));
+  }
 }
 
 function describe(item) {
@@ -362,6 +477,11 @@ function update(payload) {
     cursor = 0;
     selected = null;
     selectedFile = null;
+    fileHistory = null;
+    versionKey = "";
+    el("signal-thread").replaceChildren(new Option("New signal", ""));
+    el("signal-thread").hidden = el("signal-thread-label").hidden = true;
+    el("signal-transcript").hidden = true;
     trails = {};
   }
   state = payload.state;
@@ -413,6 +533,12 @@ function update(payload) {
   }
   renderRoster();
   renderWorkspace();
+  el("recipient").disabled = !open || Boolean(el("signal-thread").value);
+  el("send").firstChild.textContent = el("signal-thread").value ? "Send follow-up " : "Send signal ";
+  const newSignal = newEvents.some(item => item.kind === "signal");
+  if (state.signals && (newSignal || el("signal-thread").hidden)) loadSignalThreads();
+  else if (el("signal-thread").value && newEvents.some(item => item.kind === "answer_signal" ||
+    (item.kind === "observation" && item.view.signals?.length))) renderSignalThread();
   if (channelChoices() || newEvents.some(item => ["group_post", "bridge_post", "post_public"].includes(item.kind))) renderChannel();
   if (newEvents.some(event => event.kind !== "observation") || !events.length) renderFeed();
   draw();
@@ -574,11 +700,21 @@ el("saved-runs").onchange = () => {
   const id = el("saved-runs").value;
   el("export").hidden = !id;
   if (id) el("export").href = "/api/runs/" + id + "/export";
+  el("load-analysis").disabled = !id;
+  analysisRequest += 1;
+  el("run-analysis").replaceChildren();
+};
+el("compare-run").onchange = () => {
+  analysisRequest += 1;
+  el("run-analysis").replaceChildren();
 };
 el("run-logs").onclick = async () => {
   const picker = el("saved-runs");
   picker.replaceChildren();
   picker.disabled = true;
+  const compare = el("compare-run");
+  compare.disabled = true;
+  compare.replaceChildren(new Option("No comparison", ""));
   picker.onchange();
   const status = el("logs-status");
   status.textContent = "Loading runs…";
@@ -590,10 +726,39 @@ el("run-logs").onclick = async () => {
       "Run " + run.id + " · " + modes[run.mode] + " · " + run.turns + " turns · " + run.status, run.id,
     )));
     picker.disabled = !runs.length;
+    compare.replaceChildren(new Option("No comparison", ""), ...runs.map(run => new Option("Run " + run.id, run.id)));
+    compare.disabled = runs.length < 2;
     picker.onchange();
     status.textContent = runs.length ? "" : "No saved runs.";
   } catch (error) {
     status.textContent = error.message;
+  }
+};
+el("load-analysis").onclick = async () => {
+  const request = ++analysisRequest;
+  const panel = el("run-analysis");
+  panel.replaceChildren(node("p", "Loading analysis…"));
+  const ids = [...new Set([el("saved-runs").value, el("compare-run").value].filter(Boolean))];
+  try {
+    const metrics = await Promise.all(ids.map(id => api("/api/runs/" + id + "/analysis")));
+    if (request !== analysisRequest) return;
+    panel.replaceChildren(...metrics.map((data, index) => {
+      const card = node("article");
+      const replies = Object.entries(data.first_replies).map(([channel, result]) =>
+        (actionNames[channel] || channel.replaceAll("_", " ")) + " · " + result.median_turns + " turns (" + result.count + ")");
+      const collaborators = Object.entries(data.collaborative_files).map(([file, agents]) => file + " (" + agents.join(", ") + ")");
+      card.append(
+        node("strong", "Run " + ids[index]),
+        node("p", replies.length ? "Median time to first reply · " + replies.join(" / ") : "No recorded replies"),
+        node("p", "Signals · " + data.signals.delivered + " delivered · " + data.signals.observed + " in observations · "
+          + data.signals.replied + " replied · " + data.signals.followed_by_action + " followed by an action"),
+        node("p", collaborators.length ? "Collaborative files · " + collaborators.join(", ") : "No files with multiple contributors"),
+        node("p", "Work completed · " + data.finished_work),
+      );
+      return card;
+    }));
+  } catch (error) {
+    if (request === analysisRequest) panel.replaceChildren(node("p", error.message, "error"));
   }
 };
 el("add-starter").onclick = () => { addStarter(); setRunMode(); };
@@ -623,6 +788,8 @@ for (const button of document.querySelectorAll("[data-close]")) button.onclick =
 el("play-pause").onclick = () => control(state.status === "paused" ? "resume" : "pause");
 el("end").onclick = () => { if (window.confirm("End this run? Its activity log will still be available to export.")) control("end"); };
 el("filter").onchange = renderFeed;
+el("file-revisions").onchange = renderRevision;
+el("signal-thread").onchange = renderSignalThread;
 el("trails").onchange = draw;
 el("message").oninput = () => { el("counter").textContent = el("message").value.length + " / 500"; };
 el("run-form").onsubmit = async event => {
@@ -663,14 +830,16 @@ el("signal").onsubmit = async event => {
   const button = el("send");
   button.disabled = true;
   const recipient = el("recipient").value;
+  const [, thread] = el("signal-thread").value.split("/");
   const message = el("message").value;
   try {
-    const result = await api("/api/signals", {run_id: state.id, text: message, recipient: recipient || null});
+    const result = await api("/api/signals", {run_id: state.id, text: message, recipient: recipient || null, thread: thread || null});
     if (el("message").value === message) {
       el("message").value = "";
       el("message").oninput();
     }
     el("signal-status").textContent = recipient ? "Queued for Agent " + recipient + "." : "Queued for " + result.recipients.length + " agents.";
+    if (thread) renderSignalThread();
   } catch (error) { el("signal-status").textContent = error.message; }
   finally { button.disabled = !["running", "paused"].includes(state.status); }
 };
