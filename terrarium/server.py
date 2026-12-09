@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 
-from . import analysis, messages, workspace
+from . import analysis, messages, run_setup, workspace
 from .habitat import HEIGHT, MAX_SIDE, MIN_HEIGHT, MIN_WIDTH, WIDTH, dimensions
 from .inference import HOSTED_MODELS, Inference, available_models, demo_action, encode, hosted_action, model_view
 from .social import update_board
@@ -25,7 +25,7 @@ from .storage import MAX_RUN_BYTES, Storage
 from .world import (
     MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS, MAX_SIGNAL, MAX_TURNS, SYSTEM_PROMPT,
     acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, observe,
-    nearby_destinations, observer_state, remaining_agents, send_signal, tile_encounters,
+    nearby_destinations, observer_state, remaining_agents, round_agents, send_signal, tile_encounters,
 )
 
 STATIC = Path(__file__).with_name("static")
@@ -94,6 +94,7 @@ class Signal(BaseModel):
     recipient: str | None = None
     recipients: list[str] | None = Field(None, min_length=1, max_length=MAX_AGENTS)
     thread: str | None = Field(None, min_length=1, max_length=32)
+    at_round: int | None = Field(None, ge=2, le=MAX_TURNS)
 
 
 class Guest(HostedConfig):
@@ -298,10 +299,25 @@ def encounter_events(run):
     return events
 
 
+def due_signals(run):
+    if run["cursor"] != 0:
+        return []
+    pending = run.get("scheduled_signals", {})
+    due = sorted((item for item in pending.values() if item["round"] <= run["round"]),
+                 key=lambda item: item["round"])
+    events = []
+    for item in due:
+        delivered = send_signal(run, item["text"], item["ref"], item["recipients"], item["thread"])
+        events.append(event(**delivered, scheduled_round=item["round"]))
+        del pending[item["ref"]]
+    return events
+
+
 async def take_round(store, inference, path, keys, snapshot, agents):
     # Catch agents that were already on the same tile in a resumed run.
-    if encounters := encounter_events(snapshot):
-        store.save_many(snapshot, encounters)
+    start_events = encounter_events(snapshot) + due_signals(snapshot)
+    if start_events:
+        store.save_many(snapshot, start_events)
     local_slots = asyncio.Semaphore(snapshot.get("local_slots", 1))
     decisions = await asyncio.gather(*(
         select_turn(store, inference, path, keys, snapshot, agent, local_slots) for agent in agents
@@ -358,6 +374,7 @@ async def simulate(store, inference, path, keys):
 def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
     path = Path(path)
     keys = {}
+    build = run_setup.build_info()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -411,7 +428,9 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
 
     def public_view(run):
         state = observer_state(run)
+        arrived = set(round_agents(run)) if run else set()
         for agent in state["agents"]:
+            agent["entered"] = agent["id"] in arrived
             if agent["provider"]:
                 agent["connected"] = agent["id"] in keys and agent["calls"] < agent["budget"]
         return state
@@ -471,7 +490,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
                                                     if "system_prompt" in person},
                                     hosted=[{"provider": provider, "model": name, "budget": budget}
                                             for provider, name, budget, _, _ in configs],
-                                    engine=engine if data.mode == "model" else None))
+                                    engine=engine if data.mode == "model" else None,
+                                    setup=run_setup.capture(run, engine, build)))
         keys.clear()
         keys.update(new_keys)
         return public_view(run)
@@ -512,16 +532,37 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             targets = list(dict.fromkeys(targets))
             if any(agent not in run["agents"] for agent in targets):
                 raise HTTPException(404, "One or more recipients are unavailable.")
-        if run["signal_count"] >= MAX_SIGNALS:
+        pending = run.get("scheduled_signals", {})
+        if run["signal_count"] + len(pending) >= MAX_SIGNALS:
             raise HTTPException(409, "This run has reached its signal limit.")
+        if data.at_round is not None and data.at_round <= run["round"]:
+            raise HTTPException(422, "Schedule the signal for a future round.")
+        delivery_round = data.at_round or run["round"]
+        if targets and any(run["agents"][agent]["joined"] > delivery_round for agent in targets):
+            raise HTTPException(409, "A recipient has not arrived by the delivery round.")
         if data.thread:
             if not targets or len(targets) != 1:
                 raise HTTPException(422, "Choose one recipient for a thread follow-up.")
             if not any(item["thread"] == data.thread for item in run["agents"][targets[0]]["signals"]):
                 raise HTTPException(404, "That signal thread is unavailable for this recipient.")
-        details = send_signal(run, message, secrets.token_hex(5), targets, data.thread)
+        ref = secrets.token_hex(5)
+        if data.at_round is not None:
+            item = {"ref": ref, "round": data.at_round, "text": message, "recipients": targets, "thread": data.thread}
+            run.setdefault("scheduled_signals", {})[ref] = item
+            storage().save(run, event("signal_scheduled", **item))
+            return JSONResponse({"scheduled": item}, status_code=202)
+        details = send_signal(run, message, ref, targets, data.thread)
         storage().save(run, event(**details))
         return {"recipients": details["recipients"]}
+
+    @app.post("/api/runs/{run_id}/scheduled-signals/{ref}/cancel")
+    async def cancel_signal(run_id: int, ref: str):
+        run = editable_run(run_id)
+        item = run.get("scheduled_signals", {}).pop(ref, None)
+        if item is None:
+            raise HTTPException(404, "That scheduled signal is no longer pending.")
+        storage().save(run, event("signal_cancelled", ref=ref, round=item["round"]))
+        return {"cancelled": ref}
 
     @app.get("/api/runs/{run_id}/signal-threads")
     async def signal_threads(run_id: int, recipient: str | None = None, ref: str | None = None):
@@ -554,11 +595,28 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             raise HTTPException(404, "File unavailable.")
         return workspace.history(run, file)
 
+    @app.get("/api/runs/{run_id}/workspace-diff")
+    async def workspace_diff(run_id: int, file: str, before: str, after: str):
+        run = storage().load(run_id)
+        result = workspace.revision_comparison(run, file, before, after) if run else None
+        if result is None:
+            raise HTTPException(404, "Revision unavailable for this file.")
+        return result
+
     @app.get("/api/runs/{run_id}/analysis")
     async def run_analysis(run_id: int):
         if not storage().load(run_id):
             raise HTTPException(404, "Run unavailable.")
         return analysis.summarize(storage().analysis_events(run_id))
+
+    @app.get("/api/runs/{run_id}/setup")
+    async def get_setup(run_id: int):
+        run = storage().load(run_id)
+        if not run:
+            raise HTTPException(404, "Run unavailable.")
+        started, = storage().events(run_id, limit=1)
+        return {"setup": started.get("setup") or run_setup.capture(run, started.get("engine")),
+                "current_build": build, "current_engine": engine}
 
     async def local_catalog():
         try:

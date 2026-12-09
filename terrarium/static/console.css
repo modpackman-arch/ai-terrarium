@@ -149,6 +149,11 @@ dialog form { display: grid; gap: 9px; }
 .compact-list small { color: var(--soft); }
 .revision-control { display: block; margin: 0 10px 9px; }
 .revision-control select { margin-top: 4px; }
+.revision-compare { padding: 8px 10px; border-top: 1px solid var(--border); }
+.revision-compare summary { margin-bottom: 6px; font-size: 12px; cursor: pointer; }
+.revision-compare select { margin-block: 4px; }
+#revision-provenance { margin-bottom: 4px; }
+.compact-list button { margin-top: 4px; }
 .board-view { margin: 0 12px 12px; border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
 .board-view summary { cursor: pointer; font-size: 12px; }
 #logs-dialog { max-height: 90vh; overflow: auto; }

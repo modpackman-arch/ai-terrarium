@@ -1,5 +1,6 @@
 import random
 import re
+from difflib import unified_diff
 
 from .habitat import HEIGHT, WIDTH, dimensions
 from . import workboard
@@ -78,7 +79,7 @@ def describe_version(ref, revision):
     view = {"ref": ref, "file": revision["file"], "writer": revision["writer"], "parent": revision["parent"],
             "draft": revision["draft"], **({"merged": True} if revision.get("merged") else {})}
     if comments := revision.get("comments"):
-        view["comment"] = {**comments[-1], "text": comments[-1]["text"][:120]}
+        view["comment"] = {"from": comments[-1]["from"], "text": comments[-1]["text"][:120]}
     return view
 
 
@@ -181,7 +182,8 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
     draft = base != current
     file = files.setdefault(name, {})
     history = file.setdefault("versions", {current: records[current]} if current in records else {})
-    history[ref] = {"file": name, "text": content, "writer": agent, "parent": base, "draft": draft}
+    history[ref] = {"file": name, "text": content, "writer": agent, "parent": base, "draft": draft,
+                    "turn": run["turns"] + 1}
     event = {"kind": "workspace_conflict" if draft else kind, "agent": agent, "file": name,
              "revision": ref, "parent": base, "text": text}
     if draft:
@@ -191,6 +193,7 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
         person["workspace_result"] = {"name": name, "saved": True, "revision": ref}
         if draft_ref:
             history[draft_ref].update(draft=False, merged=True)
+            history[ref]["merged_from"] = draft_ref
             event.update(merged_from=draft_ref, merged_writer=history[draft_ref]["writer"])
     run.setdefault("file_updates", []).append(ref)
     return event
@@ -236,7 +239,7 @@ def act(run, agent, person, action, ref, bases=None):
             return read(run, agent, person, name, record["text"], int(action["page"]), target)
         if kind == "comment_revision":
             run["files"][name].setdefault("versions", {target: record})
-            note = {"from": agent, "text": action["text"].strip()}
+            note = {"from": agent, "text": action["text"].strip(), "turn": run["turns"] + 1}
             record.setdefault("comments", []).append(note)
             return {"kind": kind, "agent": agent, "file": name, "revision": target, "text": note["text"]}
         if not record["draft"] and (bases is None or bases.get(name) == heads(run).get(name)):
@@ -255,6 +258,20 @@ def act(run, agent, person, action, ref, bases=None):
 def history(run, name):
     records = [dict(ref=ref, **record) for ref, record in versions(run).items() if record["file"] == name]
     return {"current": heads(run).get(name), "revisions": records}
+
+
+def revision_comparison(run, name, before, after):
+    records = versions(run)
+    old, new = records.get(before), records.get(after)
+    if not old or not new or old["file"] != name or new["file"] != name:
+        return None
+    lines = unified_diff(old["text"].splitlines(keepends=True), new["text"].splitlines(keepends=True),
+                         fromfile=before, tofile=after, lineterm="")
+    return {
+        "diff": "\n".join(line.removesuffix("\n") for line in lines),
+        "earlier_comments": old.get("comments", []),
+        "merged_from": new.get("merged_from"),
+    }
 
 
 def observer_view(run):

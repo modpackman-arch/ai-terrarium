@@ -307,7 +307,8 @@ def add_inbox(run, agent, item, group=None):
 def send_signal(run, text, ref, target: str | list[str] | None = None, thread=None):
     if isinstance(target, str):
         target = [target]
-    recipients = list(run["agents"]) if target is None else list(dict.fromkeys(target))
+    arrived = round_agents(run)
+    recipients = arrived if target is None else [agent for agent in dict.fromkeys(target) if agent in arrived]
     scope = "all" if target is None else "private" if len(recipients) == 1 else "selected"
     for agent in recipients:
         signals = run["agents"][agent]["signals"]
@@ -319,7 +320,7 @@ def send_signal(run, text, ref, target: str | list[str] | None = None, thread=No
         signals.append(entry)
     run["signal_count"] += 1
     return {"kind": "signal", "ref": ref, "thread": thread or ref, "text": text, "recipients": recipients,
-            "scope": scope, "turn": run["turns"],
+            "scope": scope, "turn": run["turns"], "round": run["round"],
             "deliveries": {agent: run["agents"][agent]["signals"][-1]["ref"] for agent in recipients}}
 
 
@@ -486,6 +487,7 @@ def observer_state(run):
         "groups": [{"ref": ref, "name": group["name"], "members": group["members"]}
                    for ref, group in run["groups"].items()],
         "signals": run["signal_count"],
+        "scheduled_signals": list(run.get("scheduled_signals", {}).values()),
         "workspace": workspace.observer_view(run),
         "board": social.observer_view(run),
         "group_links": [{"ref": ref, "groups": link["groups"]} for ref, link in run.get("group_links", {}).items()],

@@ -35,10 +35,14 @@ let workspaceKey = "";
 let selectedFile = null;
 let versionKey = "";
 let fileHistory = null;
+let revisionCompareKey = "";
+let diffRequest = 0;
 let signalRequest = 0;
 let threadRequest = 0;
 let signalPending = false;
+let scheduledKey = "";
 let analysisRequest = 0;
+let copyingSetup = false;
 let channelKey = "";
 let channelRequest = 0;
 const providerNames = {openai: "OpenAI", anthropic: "Anthropic", gemini: "Google Gemini", xai: "xAI Grok", openrouter: "OpenRouter"};
@@ -280,13 +284,51 @@ function renderRevision() {
   if (!revision) return;
   el("file-text").textContent = revision.text;
   el("file-author").textContent = "Edited by Agent " + revision.writer;
-  const comments = revision.comments || [];
-  el("file-comments").hidden = !comments.length;
-  el("file-comments").replaceChildren(...comments.map(comment => {
+  renderComments("file-comments", revision.comments || []);
+  const picker = el("file-compare");
+  const key = JSON.stringify([state.id, revision.file, revision.ref]);
+  const previous = revisionCompareKey === key ? picker.value : revision.parent;
+  revisionCompareKey = key;
+  const options = fileHistory.revisions.filter(item => item.ref !== revision.ref);
+  el("revision-compare").hidden = !options.length;
+  picker.replaceChildren(...options.map(item =>
+    new Option("Agent " + item.writer + " · " + item.ref, item.ref)));
+  if (options.some(item => item.ref === previous)) picker.value = previous;
+  if (options.length && el("revision-compare").open) renderRevisionDiff();
+}
+
+function renderComments(id, comments) {
+  el(id).hidden = !comments.length;
+  el(id).replaceChildren(...comments.map(comment => {
     const entry = node("article");
-    entry.append(node("strong", "Agent " + comment.from), node("p", comment.text));
+    const turn = comment.turn ? " · Turn " + comment.turn : "";
+    entry.append(node("strong", "Agent " + comment.from + turn), node("p", comment.text));
     return entry;
   }));
+}
+
+async function renderRevisionDiff() {
+  const request = ++diffRequest;
+  const id = state.id;
+  const before = el("file-compare").value;
+  const after = fileHistory?.revisions.find(item => item.ref === el("file-revisions").value);
+  if (!before || !after) return;
+  el("file-diff").textContent = "Loading comparison…";
+  el("revision-provenance").textContent = "";
+  renderComments("earlier-comments", []);
+  try {
+    const params = new URLSearchParams({file: after.file, before, after: after.ref});
+    const result = await api("/api/runs/" + id + "/workspace-diff?" + params);
+    if (id !== state.id || request !== diffRequest) return;
+    el("file-diff").textContent = result.diff || "The file text is identical.";
+    const merged = fileHistory.revisions.find(item => item.ref === result.merged_from);
+    el("revision-provenance").textContent = merged
+      ? "Merged draft " + merged.ref + " by Agent " + merged.writer
+      : result.earlier_comments.length ? "Comments on the compared revision" : "";
+    renderComments("earlier-comments", result.earlier_comments);
+  } catch (error) {
+    if (id === state.id && request === diffRequest) el("file-diff").textContent = error.message;
+  }
 }
 
 async function renderFileHistory(file) {
@@ -299,6 +341,8 @@ async function renderFileHistory(file) {
   const picker = el("file-revisions");
   const previous = picker.value === fileHistory?.current ? null : picker.value;
   fileHistory = null;
+  diffRequest += 1;
+  el("revision-compare").hidden = true;
   versionKey = key;
   picker.disabled = true;
   el("file-text").textContent = file.text;
@@ -349,8 +393,42 @@ function renderSignalAddressing() {
   el("signal-followup-target").hidden = !thread;
   el("signal-followup-target").textContent = thread ? "Replying to @" + recipient : "";
   el("message").disabled = !open;
+  el("signal-round").disabled = !open;
+  el("signal-round").min = Math.max(2, state.round + 1);
   el("send").disabled = !open || signalPending;
-  el("send").firstChild.textContent = thread ? "Send follow-up " : "Send signal ";
+  el("send").firstChild.textContent = el("signal-round").value ? "Schedule signal " : thread ? "Send follow-up " : "Send signal ";
+}
+
+function renderScheduledSignals() {
+  const items = state.scheduled_signals || [];
+  const open = ["running", "paused"].includes(state.status);
+  const key = JSON.stringify([state.id, open, items]);
+  if (key === scheduledKey) return;
+  scheduledKey = key;
+  el("scheduled-signals").hidden = !items.length;
+  const id = state.id;
+  el("scheduled-list").replaceChildren(...items.map(item => {
+    const entry = node("article");
+    const audience = item.recipients ? item.recipients.map(agent => "@" + agent).join(", ") : "All agents";
+    entry.append(node("strong", "Round " + item.round + " · " + audience), node("p", item.text));
+    if (open) {
+      const button = node("button", "Cancel", "button small subtle");
+      button.type = "button";
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await api("/api/runs/" + id + "/scheduled-signals/" + item.ref + "/cancel", {});
+        } catch (error) {
+          if (state.id === id) el("signal-status").textContent = error.message;
+          button.disabled = false;
+        }
+      };
+      entry.append(button);
+    } else {
+      entry.append(node("small", "Pending when the run ended"));
+    }
+    return entry;
+  }));
 }
 
 function mentionTokens() {
@@ -519,6 +597,7 @@ function update(payload) {
     el("signal-thread").hidden = el("signal-thread-label").hidden = true;
     el("signal-transcript").hidden = true;
     el("signal-audience").value = "selected";
+    el("signal-round").value = "";
     el("recipient").value = "";
     el("signal-status").textContent = "";
     trails = {};
@@ -561,15 +640,18 @@ function update(payload) {
   el("play-pause").textContent = state.status === "paused" ? "Resume" : "Pause";
   el("end").hidden = !open;
   el("run-logs").hidden = !state.id;
-  const list = state.agents.map(a => a.id).join(",");
+  const arrived = state.agents.filter(agent => agent.entered !== false);
+  const list = arrived.map(a => a.id).join(",");
   if (agentList !== list) {
     agentList = list;
     el("recipient-picker").replaceChildren(new Option("Add @", ""),
-      ...state.agents.map(agent => new Option("@" + agent.id, agent.id)));
+      ...arrived.map(agent => new Option("@" + agent.id, agent.id)));
   }
   renderRoster();
   renderWorkspace();
   renderSignalAddressing();
+  renderScheduledSignals();
+  el("copy-run").disabled = !el("saved-runs").value || open || copyingSetup;
   const newSignal = newEvents.some(item => item.kind === "signal");
   if (state.signals && (newSignal || el("signal-thread").hidden)) loadSignalThreads();
   else if (el("signal-thread").value && newEvents.some(item => item.kind === "answer_signal" ||
@@ -645,12 +727,19 @@ function bindModels(provider, key, model, list, catalog, status) {
 const resetGuestModel = bindModels(el("provider"), el("key"), el("guest-model"), el("guest-list"),
                                  el("guest-catalog"), el("guest-model-status"));
 
-function addStarter() {
+function addStarter(profile = null) {
   const container = el("starters");
   if (container.children.length >= 12) return;
   const row = el("starter-template").content.firstElementChild.cloneNode(true);
   const field = name => row.querySelector('[data-field="' + name + '"]');
-  bindModels(field("provider"), field("key"), field("model"), field("list"), field("catalog"), field("status"));
+  const reset = bindModels(field("provider"), field("key"), field("model"), field("list"), field("catalog"), field("status"));
+  if (profile) {
+    field("provider").value = profile.provider;
+    reset(profile.model);
+    field("count").value = profile.count;
+    field("budget").value = profile.budget;
+    field("prompt").value = profile.system_prompt;
+  }
   field("remove").onclick = () => { row.remove(); setRunMode(); };
   container.append(row);
 }
@@ -663,13 +752,14 @@ function updateLocalCatalog(row) {
   picker.hidden = !localCatalog.length;
 }
 
-function addLocal() {
+function addLocal(profile = null) {
   const container = el("local-starters");
   if (container.children.length >= 10) return;
   const row = el("local-template").content.firstElementChild.cloneNode(true);
   const field = name => row.querySelector('[data-local="' + name + '"]');
-  field("model").value = localModel;
-  if (!container.children.length) field("count").value = "10";
+  field("model").value = profile?.model || localModel;
+  field("count").value = profile?.count ?? (container.children.length ? 1 : 10);
+  field("prompt").value = profile?.system_prompt ?? "";
   field("catalog").onchange = () => { field("model").value = field("catalog").value; };
   field("remove").onclick = () => { row.remove(); setRunMode(); };
   updateLocalCatalog(row);
@@ -728,6 +818,7 @@ function guestDialog(agent = null) {
 
 el("new-run").onclick = () => {
   el("run-error").textContent = "";
+  el("copied-setup").hidden = true;
   setRunMode();
   el("run-dialog").showModal();
 };
@@ -736,6 +827,7 @@ el("saved-runs").onchange = () => {
   el("export").hidden = !id;
   if (id) el("export").href = "/api/runs/" + id + "/export";
   el("load-analysis").disabled = !id;
+  el("copy-run").disabled = !id || ["running", "paused"].includes(state.status) || copyingSetup;
   analysisRequest += 1;
   el("run-analysis").replaceChildren();
 };
@@ -769,6 +861,56 @@ el("run-logs").onclick = async () => {
     status.textContent = error.message;
   }
 };
+el("copy-run").onclick = async () => {
+  const id = el("saved-runs").value;
+  if (copyingSetup || !id || ["running", "paused"].includes(state.status)) return;
+  copyingSetup = true;
+  el("copy-run").disabled = true;
+  try {
+    const {setup, current_build: build, current_engine: engine} = await api("/api/runs/" + id + "/setup");
+    if (el("saved-runs").value !== id || !el("logs-dialog").open) return;
+    if (["running", "paused"].includes(state.status)) {
+      el("logs-status").textContent = "End the active run before starting a copy.";
+      return;
+    }
+    el("mode").value = setup.mode;
+    el("seed").value = setup.seed;
+    el("map-width").value = setup.width;
+    el("map-height").value = setup.height;
+    el("initial").value = Math.min(setup.agents, Number(el("initial").max));
+    el("schedule").value = setup.parallel ? "parallel" : "serial";
+    el("slots").value = setup.local_slots;
+    el("reason").checked = setup.reasoning;
+    el("local-starters").replaceChildren();
+    el("starters").replaceChildren();
+    setup.local.forEach(addLocal);
+    setup.hosted.forEach(addStarter);
+    setRunMode();
+    const copy = el("copied-setup");
+    const notes = ["Copied starting settings from Run " + id + "."];
+    if (setup.build?.fingerprint && setup.build.fingerprint !== build.fingerprint) notes.push("The app build has changed.");
+    if (setup.engine && setup.engine !== engine) notes.push("Original inference server was " + setup.engine + ". This server uses " + engine + ".");
+    if (setup.hosted.length) notes.push("Enter API keys for the hosted models.");
+    copy.textContent = notes.join(" ");
+    copy.hidden = false;
+    el("run-error").textContent = "";
+    el("logs-dialog").close();
+    el("run-dialog").showModal();
+  } catch (error) {
+    el("logs-status").textContent = error.message;
+  } finally {
+    copyingSetup = false;
+    el("copy-run").disabled = !el("saved-runs").value || ["running", "paused"].includes(state.status);
+  }
+};
+
+function describeEvidence(title, items, describe) {
+  const details = node("details");
+  details.append(node("summary", title + " · " + items.length));
+  details.append(...items.map(item => node("p", describe(item))));
+  return details;
+}
+
 el("load-analysis").onclick = async () => {
   const request = ++analysisRequest;
   const panel = el("run-analysis");
@@ -779,15 +921,35 @@ el("load-analysis").onclick = async () => {
     if (request !== analysisRequest) return;
     panel.replaceChildren(...metrics.map((data, index) => {
       const card = node("article");
-      const replies = Object.entries(data.first_replies).map(([channel, result]) =>
-        (actionNames[channel] || channel.replaceAll("_", " ")) + " · " + result.median_turns + " turns (" + result.count + ")");
+      const replies = Object.entries(data.reply_opportunities).map(([channel, result]) => {
+        const name = actionNames[channel] || channel.replaceAll("_", " ");
+        const latency = data.first_replies[channel];
+        return name + " · " + result.replied + "/" + result.exposed + " replied · " + result.unanswered + " unanswered"
+          + (result.replyable < result.exposed ? " · " + result.replyable + " with a reply option" : "")
+          + (latency ? " · median " + latency.median_turns + " recipient turns" : "");
+      });
       const collaborators = Object.entries(data.collaborative_files).map(([file, agents]) => file + " (" + agents.join(", ") + ")");
+      const {nearby, workspace, both_channels: channels} = data.opportunities;
+      const {first_contact_turn: contact, forum_open_turn: forum} = data.discovery;
       card.append(
         node("strong", "Run " + ids[index]),
-        node("p", replies.length ? "Median time to first reply · " + replies.join(" / ") : "No recorded replies"),
+        node("p", "First contact · " + (contact === null ? "none" : "turn " + contact)
+          + " · Forum opened · " + (forum === null ? "never" : "turn " + forum)),
+        node("p", "Nearby speech · " + nearby.spoken + "/" + nearby.eligible + " eligible decisions"
+          + " · Workspace used · " + workspace.used + "/" + workspace.eligible),
+        node("p", "Both channels available · " + channels.eligible + " decisions · " + channels.public
+          + " forum posts · " + channels.private + " private messages"),
+        node("p", "Invalid, failed, or skipped turns · " + (data.decisions.invalid + data.decisions.error + data.decisions.skipped)),
         node("p", "Signals · " + data.signals.delivered + " delivered · " + data.signals.observed + " in observations · "
-          + data.signals.replied + " replied · " + data.signals.followed_by_action + " followed by an action"),
+          + data.signals.replied + " replied · " + data.signal_outcomes.unseen + " unseen · "
+          + data.signal_outcomes.other_action_on_first_exposure + " followed by a different action"),
+        describeEvidence("Reply outcomes", replies, item => item),
         node("p", collaborators.length ? "Collaborative files · " + collaborators.join(", ") : "No files with multiple contributors"),
+        describeEvidence("Cross-author merges", data.cross_author_merges, item =>
+          item.file + " · " + item.draft + " by Agent " + item.author + " merged by Agent " + item.merged_by),
+        describeEvidence("Edits following review", data.edits_after_review, item =>
+          item.file + " · " + item.reviewed_revision + " → " + item.revision + " · Reviewers " + item.reviewers.join(", ")
+          + (item.review_visible ? " · Review in editing observation" : "")),
         node("p", "Work completed · " + data.finished_work),
       );
       return card;
@@ -824,8 +986,11 @@ el("play-pause").onclick = () => control(state.status === "paused" ? "resume" : 
 el("end").onclick = () => { if (window.confirm("End this run? Its activity log will still be available to export.")) control("end"); };
 el("filter").onchange = renderFeed;
 el("file-revisions").onchange = renderRevision;
+el("file-compare").onchange = renderRevisionDiff;
+el("revision-compare").ontoggle = () => { if (el("revision-compare").open) renderRevisionDiff(); };
 el("signal-thread").onchange = renderSignalThread;
 el("signal-audience").onchange = renderSignalAddressing;
+el("signal-round").oninput = renderSignalAddressing;
 el("recipient-picker").onchange = () => {
   const picker = el("recipient-picker");
   const id = picker.value;
@@ -878,13 +1043,20 @@ el("signal").onsubmit = async event => {
   renderSignalAddressing();
   const runId = state.id;
   const message = el("message").value;
+  const roundField = el("signal-round");
+  const atRound = roundField.value ? Number(roundField.value) : null;
   try {
     const address = addressSignal();
-    const result = await api("/api/signals", {run_id: runId, text: message, ...address});
+    const result = await api("/api/signals", {run_id: runId, text: message, ...address, at_round: atRound});
     if (state.id !== runId) return;
     if (el("message").value === message) {
       el("message").value = "";
       el("message").oninput();
+    }
+    if (result.scheduled) {
+      if (Number(roundField.value) === atRound) roundField.value = "";
+      el("signal-status").textContent = "Scheduled for round " + result.scheduled.round + ".";
+      return;
     }
     const audience = address.recipient || address.recipients
       ? result.recipients.map(id => "@" + id).join(", ")

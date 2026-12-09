@@ -91,6 +91,8 @@ def observer_view(run):
 
 
 def update_board(run):
+    # A registered arrival counts toward the next opening or expansion.
+    # Existing forum memberships remain in place while those contacts form.
     agents = set(run["agents"])
     if len(agents) < 2 or any(not (agents - {key}).issubset(person["contacts"]) for key, person in run["agents"].items()):
         return None

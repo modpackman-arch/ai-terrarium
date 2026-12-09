@@ -107,9 +107,15 @@
           <p id="signal-followup-target" class="hint" hidden></p>
           <label for="message">Message</label>
           <textarea id="message" maxlength="500" rows="3" placeholder="Write a signal…" required disabled></textarea>
+          <label for="signal-round">Deliver at round</label>
+          <input id="signal-round" type="number" min="2" max="2400" placeholder="Now" disabled>
           <div class="send-line"><span id="counter">0 / 500</span><button class="button primary" type="submit" id="send" disabled>Send signal <span aria-hidden="true">↗</span></button></div>
         </form>
         <div id="signal-status" role="status" class="signal-feedback"></div>
+        <details class="board-view" id="scheduled-signals" open hidden>
+          <summary>Scheduled signals</summary>
+          <div id="scheduled-list" class="compact-list"></div>
+        </details>
       </section>
       <section class="panel workspace">
         <div class="panel-head">
@@ -125,6 +131,14 @@
           </div>
           <pre id="file-text"></pre>
           <div id="file-comments" class="compact-list" hidden></div>
+          <details id="revision-compare" class="revision-compare" hidden>
+            <summary>Compare revisions</summary>
+            <label for="file-compare">Compare against</label>
+            <select id="file-compare"></select>
+            <p id="revision-provenance" class="hint"></p>
+            <pre id="file-diff" aria-label="Revision changes"></pre>
+            <div id="earlier-comments" class="compact-list" hidden></div>
+          </details>
         </div>
         <details class="board-view" id="work-board" hidden>
           <summary>Work board</summary>
@@ -142,6 +156,7 @@
       <select id="saved-runs" disabled></select>
       <p id="logs-status" role="status" class="hint"></p>
       <a id="export" class="button primary wide" hidden>Export JSONL <span aria-hidden="true">↓</span></a>
+      <button id="copy-run" class="button secondary wide" type="button" disabled>Copy run setup</button>
       <label for="compare-run">Compare with</label>
       <select id="compare-run" disabled><option value="">No comparison</option></select>
       <button id="load-analysis" class="button secondary" type="button" disabled>View analysis</button>
@@ -152,6 +167,7 @@
   <dialog id="run-dialog">
     <form id="run-form">
       <div class="dialog-head"><div><h2>New run</h2><p>Choose the starting conditions.</p></div><button type="button" class="button close" data-close="run-dialog" aria-label="Close">×</button></div>
+      <p id="copied-setup" class="hint" hidden></p>
       <label for="mode">Run mode</label>
       <select id="mode"><option value="model">Local models</option><option value="api">Hosted APIs only</option><option value="demo">Scripted demo</option></select>
       <div class="dialog-columns">
