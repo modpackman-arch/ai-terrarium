@@ -130,6 +130,10 @@
         <div id="initial-field"><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
       </div>
       <div class="dialog-columns">
+        <div><label for="map-width">Map width</label><input id="map-width" type="number" min="32" max="256" value="64" required></div>
+        <div><label for="map-height">Map height</label><input id="map-height" type="number" min="24" max="256" value="40" required></div>
+      </div>
+      <div class="dialog-columns">
         <div><label for="schedule">Turn scheduling</label><select id="schedule"><option value="parallel">Simultaneous rounds</option><option value="serial">One at a time</option></select></div>
         <div id="slots-field"><label for="slots">Local requests at once</label><input type="number" id="slots" min="1" max="10" value="2" required></div>
       </div>
@@ -168,6 +172,10 @@
         <span class="hint" id="guest-model-status" role="status"></span>
       </div>
       <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="1" max="100" value="20" required></div>
+      <div id="guest-prompt-field">
+        <label for="guest-prompt">System prompt (optional)</label>
+        <textarea id="guest-prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea>
+      </div>
       <p class="hint">Keys stay in this server session. The provider receives this agent’s observations, including messages it can read. API charges apply.</p>
       <p id="guest-error" role="alert" class="error"></p>
       <button class="button primary wide" type="submit" id="guest-submit">Add agent</button>
@@ -181,6 +189,7 @@
         <label>Agents<input data-local="count" type="number" min="1" max="10" value="1" required></label>
       </div>
       <select aria-label="Models from the local server" data-local="catalog" hidden></select>
+      <label>System prompt (optional)<textarea data-local="prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea></label>
       <button type="button" class="button small subtle" data-local="remove">Remove model</button>
     </fieldset>
   </template>
@@ -201,6 +210,7 @@
         <label>Agents<input data-field="count" type="number" min="1" max="12" value="1" required></label>
         <label>Call cap per agent<input data-field="budget" type="number" min="1" max="100" value="20" required></label>
       </div>
+      <label>System prompt (optional)<textarea data-field="prompt" maxlength="512" rows="2" placeholder="Choose one action."></textarea></label>
       <button type="button" class="button small subtle" data-field="remove">Remove model</button>
     </fieldset>
   </template>

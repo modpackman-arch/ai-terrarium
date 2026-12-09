@@ -1,6 +1,8 @@
 import random
 import re
 
+from .habitat import HEIGHT, WIDTH, dimensions
+
 SITE_RADIUS = 2
 FILE_LIMIT = 12
 NAME_LIMIT = 24
@@ -10,15 +12,18 @@ ACTIONS = {"read_file", "write_file", "append_file", "share_workspace"}
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,23}")
 
 
-def site(seed):
+def site(seed, width=WIDTH, height=HEIGHT):
     rng = random.Random(seed ^ 0x57A9)
-    return 32 + rng.randint(-2, 2), 20 + rng.randint(-2, 2)
+    # Keep the discovery area clear of the inner spawn columns on compact maps.
+    max_jitter = width // 8 - SITE_RADIUS - 1
+    dx = max(-max_jitter, min(max_jitter, rng.randint(-2, 2)))
+    return width // 2 + dx, height // 2 + rng.randint(-2, 2)
 
 
 def discover(run, person):
     if person.get("workspace_found"):
         return False
-    x, y = site(run["seed"])
+    x, y = site(run["seed"], *dimensions(run))
     if max(abs(person["x"] - x), abs(person["y"] - y)) > SITE_RADIUS:
         return False
     person["workspace_found"] = True
@@ -110,7 +115,7 @@ def act(run, agent, person, action):
 
 
 def observer_view(run):
-    x, y = site(run["seed"])
+    x, y = site(run["seed"], *dimensions(run))
     return {
         "x": x, "y": y, "radius": SITE_RADIUS,
         "discovered": [key for key, person in run["agents"].items() if person.get("workspace_found")],

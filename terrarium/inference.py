@@ -16,9 +16,10 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def model_view(view):
+def model_view(view, system_prompt=SYSTEM_PROMPT):
     # Leave space for the template and completion, including for Unicode text.
-    while len(encode(view).encode()) > 3520:
+    budget = 3520 - max(0, len(system_prompt.encode()) - len(SYSTEM_PROMPT))
+    while len(encode(view).encode()) > budget:
         for key in ("memory", "messages", "marks", "public_board", "group_links", "shared_groups", "group_invitations", "signals", "groups"):
             entries = view.get(key, [])
             if len(entries) > (1 if key in ("signals", "groups") else 0):
@@ -79,9 +80,9 @@ class Inference:
         response.raise_for_status()
         return sorted({entry[field] for entry in response.json()[collection] if isinstance(entry.get(field), str)})
 
-    async def act(self, view, seed, reasoning, model=None):
+    async def act(self, view, seed, reasoning, model=None, *, system_prompt=SYSTEM_PROMPT):
         model = model or self.model
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": encode(view)}]
+        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": encode(view)}]
         schema = action_schema(view["actions"])
         if self.engine == "ollama":
             data = {
@@ -112,7 +113,7 @@ class Inference:
         }
 
 
-def demo_action(view, person):
+def demo_action(view, person, width, height):
     options = view["actions"]
     if any(not signal["seen"] for signal in person["signals"]) and "answer_signal" in options:
         return {"action": "answer_signal", "to": options["answer_signal"]["to"][-1],
@@ -124,16 +125,17 @@ def demo_action(view, person):
         if not folder.get("result"):
             return {"action": "read_file", "name": name, "page": "1"}
     x, y = person["x"], person["y"]
+    center_x, center_y = width // 2, height // 2
     if person["turns"] % 12 == 0:
         return {"action": "mark", "text": "This is the place where I stopped to look around."}
     if person["turns"] % 7 == 1:
         return {"action": "inspect"}
     if "answer_mark" in options and person["turns"] % 7 == 2:
         return {"action": "answer_mark", "to": options["answer_mark"]["to"][-1], "text": "I found this mark."}
-    if x != 32:
-        return {"action": "move", "direction": "east" if x < 32 else "west"}
-    if y != 20:
-        return {"action": "move", "direction": "south" if y < 20 else "north"}
+    if x != center_x:
+        return {"action": "move", "direction": "east" if x < center_x else "west"}
+    if y != center_y:
+        return {"action": "move", "direction": "south" if y < center_y else "north"}
     return {"action": "wait"}
 
 
@@ -194,9 +196,9 @@ async def available_models(http, provider, key):
         params["pageToken"] = page_token
 
 
-async def gemini_action(http, endpoint, headers, model, prompt, schema, reasoning):
+async def gemini_action(http, endpoint, headers, model, prompt, schema, reasoning, system_prompt):
     config = {"max_output_tokens": HOSTED_OUTPUT_LIMIT}
-    body = {"model": model.removeprefix("models/"), "system_instruction": SYSTEM_PROMPT,
+    body = {"model": model.removeprefix("models/"), "system_instruction": system_prompt,
             "input": prompt, "store": False, "generation_config": config}
     if schema is not None:
         body["response_format"] = {"type": "text", "mime_type": "application/json", "schema": schema}
@@ -218,7 +220,8 @@ async def gemini_action(http, endpoint, headers, model, prompt, schema, reasonin
                  **trace(summary if reasoning else "", "Provider reasoning summary")}
 
 
-async def hosted_action(http, provider, key, view, reasoning, model=None, wire_mode="structured"):
+async def hosted_action(http, provider, key, view, reasoning, model=None, wire_mode="structured", *,
+                        system_prompt=SYSTEM_PROMPT):
     endpoint, headers = provider_connection(provider, key)
     model = model or HOSTED_MODELS[provider]
     schema = hosted_schema(view["actions"])
@@ -227,11 +230,11 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
         prompt += '\nReturn a JSON object with the selected action under "action" and its fields.'
     if provider == "gemini":
         return await gemini_action(http, endpoint, headers, model, prompt,
-                                   schema if wire_mode == "structured" else None, reasoning)
+                                   schema if wire_mode == "structured" else None, reasoning, system_prompt)
     messages = [{"role": "user", "content": prompt}]
     if provider == "openrouter" or (provider in ("openai", "xai") and wire_mode == "chat"):
         body = {
-            "model": model, "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
+            "model": model, "messages": [{"role": "system", "content": system_prompt}, *messages],
             ("max_tokens" if provider == "xai" else "max_completion_tokens"): HOSTED_OUTPUT_LIMIT,
         }
         if provider == "openrouter" and wire_mode == "structured":
@@ -256,11 +259,11 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
         }
 
     if provider in ("openai", "xai"):
-        body = {"model": model, "instructions": SYSTEM_PROMPT, "input": prompt,
+        body = {"model": model, "instructions": system_prompt, "input": prompt,
                 "store": False, "max_output_tokens": HOSTED_OUTPUT_LIMIT}
         if provider == "xai":
             body.pop("instructions")
-            body["input"] = [{"role": "system", "content": SYSTEM_PROMPT}, *messages]
+            body["input"] = [{"role": "system", "content": system_prompt}, *messages]
         if wire_mode == "structured":
             body["text"] = {"format": {"type": "json_schema", "name": "action", "schema": schema, "strict": True}}
             if provider == "openai" and reasoning:
@@ -277,7 +280,7 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
         summary = "\n".join(block["text"] for item in output if item["type"] == "reasoning"
                             for block in item.get("summary", []) if block.get("type") in ("summary_text", "text"))
     else:
-        body = {"model": model, "system": SYSTEM_PROMPT, "messages": messages, "max_tokens": HOSTED_OUTPUT_LIMIT}
+        body = {"model": model, "system": system_prompt, "messages": messages, "max_tokens": HOSTED_OUTPUT_LIMIT}
         if wire_mode == "structured":
             body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
             if reasoning:

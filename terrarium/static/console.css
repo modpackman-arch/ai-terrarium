@@ -53,7 +53,7 @@ h2 { font-size: 16px; letter-spacing: -.025em; }
 .panel { min-width: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); overflow: hidden; box-shadow: 0 12px 35px #0002; }
 .panel-head { min-height: 65px; padding: 12px 17px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .panel-head p, .dialog-head p { font-size: 12px; color: var(--soft); margin-top: 4px; }
-.map-wrap { margin: 0 12px; position: relative; overflow: hidden; border: 1px solid #334846; border-radius: 9px; aspect-ratio: 64 / 36; min-height: 215px; background: #142a29; }
+.map-wrap { margin: 0 12px; position: relative; overflow: hidden; border: 1px solid #334846; border-radius: 9px; aspect-ratio: var(--map-ratio, 64 / 40); min-height: 215px; max-height: min(75vh, 720px); background: #142a29; }
 canvas { width: 100%; height: 100%; position: absolute; inset: 0; }
 .map-tag, .map-axis { position: absolute; pointer-events: none; font: 600 10px var(--mono); letter-spacing: .09em; color: #d2e5de; border-radius: 5px; background: #0a191add; border: 1px solid #425854; padding: 6px 8px; }
 .map-tag { top: 11px; left: 11px; }
@@ -144,7 +144,7 @@ dialog form { display: grid; gap: 9px; }
 #run-dialog { max-height: 90vh; overflow: auto; }
 .starter { margin: 9px 0; padding: 9px; border: 1px solid var(--border); border-radius: 8px; min-width: 0; }
 .starter legend { color: var(--accent); padding-inline: 4px; font-size: 11px; }
-.starter input, .starter select, #schedule, #slots { margin-top: 5px; }
+.starter input, .starter select, .starter textarea, #guest-prompt, #schedule, #slots { margin-top: 5px; }
 .model-lookup { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .channel-log { min-height: 110px; }
 .channels .select-label { flex: 0 1 44%; }

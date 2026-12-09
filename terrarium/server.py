@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 
+from .habitat import HEIGHT, MAX_SIDE, MIN_HEIGHT, MIN_WIDTH, WIDTH, dimensions
 from .inference import HOSTED_MODELS, Inference, available_models, demo_action, encode, hosted_action, model_view
 from .social import update_board
 from .storage import MAX_RUN_BYTES, Storage
@@ -47,7 +48,16 @@ class ModelAccess(BaseModel):
         return key
 
 
-class HostedConfig(ModelAccess):
+class AgentPrompt(BaseModel):
+    system_prompt: str | None = Field(None, max_length=512)
+
+    def prompt(self):
+        if self.system_prompt and self.system_prompt.strip():
+            return self.system_prompt
+        return SYSTEM_PROMPT
+
+
+class HostedConfig(ModelAccess, AgentPrompt):
     model: str | None = Field(None, min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$")
     budget: int = Field(20, ge=1, le=100)
 
@@ -59,13 +69,15 @@ class Starter(HostedConfig):
     count: int = Field(1, ge=1, le=MAX_AGENTS)
 
 
-class LocalStarter(BaseModel):
+class LocalStarter(AgentPrompt):
     model: str = Field(min_length=1, max_length=200)
     count: int = Field(1, ge=1, le=MAX_LOCAL_AGENTS)
 
 
 class Start(BaseModel):
     seed: int = Field(41, ge=0, le=2147483647)
+    width: int = Field(WIDTH, ge=MIN_WIDTH, le=MAX_SIDE)
+    height: int = Field(HEIGHT, ge=MIN_HEIGHT, le=MAX_SIDE)
     agents: int = Field(MAX_LOCAL_AGENTS, ge=1, le=MAX_LOCAL_AGENTS)
     mode: Literal["demo", "model", "api"] = "model"
     reasoning: bool = True
@@ -105,15 +117,16 @@ def end_reason(run, path):
 
 async def select_action(inference, keys, run, agent, view, reasoning):
     person = run["agents"][agent]
+    system_prompt = person.get("system_prompt", SYSTEM_PROMPT)
     provider = person["provider"]
     if provider:
         return await hosted_action(inference.http, provider, keys[agent], view, reasoning,
-                                   person.get("model"), person.get("wire_mode", "structured"))
+                                   person.get("model"), person.get("wire_mode", "structured"), system_prompt=system_prompt)
     if run["mode"] == "demo":
         await asyncio.sleep(0.20)
-        return encode(demo_action(view, person)), {}
+        return encode(demo_action(view, person, *dimensions(run))), {}
     seed = (run["seed"] + ((run["round"] - 1) * MAX_AGENTS) + int(agent)) % 2147483647
-    return await inference.act(view, seed, reasoning, person.get("model"))
+    return await inference.act(view, seed, reasoning, person.get("model"), system_prompt=system_prompt)
 
 
 def still_running(store, snapshot):
@@ -162,8 +175,10 @@ def record_response(store, run_id, started, identity, **details):
 
 
 async def request_turn(store, inference, path, keys, snapshot, agent):
-    view = model_view(observe(snapshot, agent, choices(snapshot, agent)))
-    agent_model = snapshot["agents"][agent].get("model")
+    person = snapshot["agents"][agent]
+    system_prompt = person.get("system_prompt", SYSTEM_PROMPT)
+    view = model_view(observe(snapshot, agent, choices(snapshot, agent)), system_prompt)
+    agent_model = person.get("model")
     reasoning = (snapshot["reasoning"] and snapshot["mode"] != "demo"
                  and agent_model not in snapshot.get("local_no_thinking", []))
     for attempt in range(2):
@@ -180,7 +195,7 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
             person["calls"] += 1
         identity = {"agent": agent, "round": run["round"], "attempt": run["attempts"]}
         store.save(run, event("observation", **identity,
-                              system=SYSTEM_PROMPT, view=view, reasoning_requested=reasoning, provider=provider,
+                              system=system_prompt, view=view, reasoning_requested=reasoning, provider=provider,
                               model=person.get("model"), mode=person.get("wire_mode", "structured") if provider else None))
         start = time.monotonic()
         try:
@@ -407,10 +422,12 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
                 raise HTTPException(409, "End the current run before starting another.")
 
         require_idle()
+        local_configs = []
         local_models = []
         if data.mode == "model":
-            local_models = ([entry.model.strip() for entry in data.local for _ in range(entry.count)]
-                            if data.local else [model] * data.agents)
+            local_configs = ([(entry.model.strip(), entry.prompt()) for entry in data.local for _ in range(entry.count)]
+                             if data.local else [(model, SYSTEM_PROMPT)] * data.agents)
+            local_models = [name for name, _ in local_configs]
             if len(local_models) > MAX_LOCAL_AGENTS or any(not name or not name.isprintable() for name in local_models):
                 raise HTTPException(422, f"Choose valid model names and up to {MAX_LOCAL_AGENTS} local agents.")
             if engine == "llama" and len(set(local_models)) > 1:
@@ -418,24 +435,28 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
                 if not set(local_models) <= set(catalog):
                     raise HTTPException(422, "Use model IDs listed by your llama.cpp server in router mode.")
                 require_idle()
-        configs = [(config.provider, config.model_id(), config.budget, config.key())
+        configs = [(config.provider, config.model_id(), config.budget, config.key(), config.prompt())
                    for config in data.hosted for _ in range(config.count)] if data.mode == "api" else []
         if data.mode == "api" and not 1 <= len(configs) <= MAX_AGENTS:
             raise HTTPException(422, f"Start an API-only run with between 1 and {MAX_AGENTS} agents.")
         count = len(configs) or len(local_models) or data.agents
-        run = create_run(data.seed, count, data.mode, time.time(), data.reasoning, data.parallel, data.local_slots)
-        for person, name in zip(run["agents"].values(), local_models):
-            person["model"] = name
+        run = create_run(data.seed, count, data.mode, time.time(), data.reasoning, data.parallel, data.local_slots,
+                         width=data.width, height=data.height)
+        for person, (name, prompt) in zip(run["agents"].values(), local_configs):
+            person.update(model=name, system_prompt=prompt)
         new_keys = {}
-        for agent, (provider, model_id, budget, key) in zip(run["agents"], configs):
-            run["agents"][agent].update(provider=provider, model=model_id, budget=budget)
+        for agent, (provider, model_id, budget, key, prompt) in zip(run["agents"], configs):
+            run["agents"][agent].update(provider=provider, model=model_id, budget=budget, system_prompt=prompt)
             new_keys[agent] = key
         storage().create(run, event("started", text={"demo": "Demo run started.", "model": "Model run started.",
                                                     "api": "API-only run started."}[data.mode],
-                                    seed=data.seed, agents=count, local_models=local_models,
+                                    seed=data.seed, width=data.width, height=data.height, vision_radius=run["vision_radius"],
+                                    agents=count, local_models=local_models,
                                     reasoning=data.reasoning, parallel=data.parallel, local_slots=data.local_slots,
+                                    system_prompts={agent: person["system_prompt"] for agent, person in run["agents"].items()
+                                                    if "system_prompt" in person},
                                     hosted=[{"provider": provider, "model": name, "budget": budget}
-                                            for provider, name, budget, _ in configs],
+                                            for provider, name, budget, _, _ in configs],
                                     engine=engine if data.mode == "model" else None))
         keys.clear()
         keys.update(new_keys)
@@ -504,6 +525,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             raise HTTPException(409, "Hosted agents join model runs.")
         key = data.key()
         if data.reconnect:
+            if data.system_prompt is not None:
+                raise HTTPException(422, "System prompts can only be set when adding an agent.")
             agent = data.reconnect
             person = run["agents"].get(agent)
             if not person or person["provider"] != data.provider:
@@ -517,8 +540,11 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             agent = add_agent(run, data.provider, data.budget, data.model_id())
             if not agent:
                 raise HTTPException(409, "There is no unoccupied starting site with enough separation.")
+            system_prompt = data.prompt()
+            run["agents"][agent]["system_prompt"] = system_prompt
             key_event = event("joined", agent=agent, text="Hosted agent will start next round.",
-                              provider=data.provider, model=data.model_id(), budget=data.budget)
+                              provider=data.provider, model=data.model_id(), budget=data.budget,
+                              system_prompt=system_prompt)
         storage().save(run, key_event)
         keys[agent] = key
         return public_view(run)

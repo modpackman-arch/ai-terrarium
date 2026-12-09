@@ -38,6 +38,58 @@ def test_equal_isolated_initial_observations_and_rounds():
     assert {person["turns"] for person in run["agents"].values()} == {3}
 
 
+def test_custom_habitat_rescales_spawns_edges_and_hidden_workspace():
+    from terrarium.world import observer_state
+    from terrarium.workspace import SITE_RADIUS, site
+
+    run = create_run(41, 10, "model", 0, width=32, height=25)
+    x, y = site(run["seed"], 32, 25)
+    origins = [person["origin"] for person in run["agents"].values()]
+    assert len({tuple(origin) for origin in origins}) == 10
+    assert all(0 <= a < 32 and 0 <= b < 25 for a, b in origins)
+    assert min(abs(a - c) + abs(b - d) for a, b in origins for c, d in origins if [a, b] != [c, d]) >= 8
+    assert all(max(abs(a - x), abs(b - y)) > SITE_RADIUS for a, b in origins)
+    assert all("nearby_agents" not in get_view(run, agent) for agent in run["agents"])
+    guest = add_agent(run, "openai", 2)
+    assert guest == "11"
+    assert run["agents"][guest]["origin"] not in origins
+    assert run["agents"][guest]["joined"] == 2
+
+    run["agents"]["01"].update(x=31, y=24)
+    assert set(choices(run, "01")["move"]["direction"]) == {"west", "north"}
+    assert action_error(choices(run, "01"), {"action": "move", "direction": "east"})
+    state = observer_state({**run, "id": 1})
+    assert (state["width"], state["height"]) == (32, 25)
+    assert [state["workspace"][axis] for axis in ("x", "y")] == [x, y]
+    run["agents"]["01"].update(x=x, y=y)
+    assert "folder" not in get_view(run, "01")
+    assert apply(run, "01", {"action": "inspect"}, "inspect")["workspace_found"]
+
+
+def test_vision_refreshes_inside_the_neighborhood_without_introducing_strangers():
+    from terrarium.world import tile_encounters
+
+    run = create_run(41, 3, "model", 0)
+    first, other, far = run["agents"].values()
+    first.update(x=8, y=8)
+    other.update(x=9, y=7, system_prompt="A private experimental prompt.")
+    far.update(x=10, y=7)
+    view = get_view(run, "01")
+    assert view["nearby_agents"] == [{"offset_from_you": [1, -1], "direction": "northeast"}]
+    assert "direct" not in view["actions"] and other["system_prompt"] not in json.dumps(view)
+
+    other.update(x=8, y=9)
+    assert get_view(run, "01")["nearby_agents"] == [{"offset_from_you": [0, 1], "direction": "south"}]
+    other.update(x=8, y=10)
+    assert "nearby_agents" not in get_view(run, "01")
+    other.update(x=8, y=8)
+    assert len(tile_encounters(run)) == 1
+    assert get_view(run, "01")["nearby_agents"] == [{"offset_from_you": [0, 0], "direction": "here", "id": "02"}]
+    assert get_view(run, "01")["actions"]["direct"]["to"] == ["02"]
+    del run["vision_radius"]
+    assert "nearby_agents" not in get_view(run, "01")
+
+
 def test_private_and_broadcast_delivery_keeps_source_and_scope_out_of_view():
     run = create_run(41, 3, "model", 0)
     original = get_view(run, "02")
@@ -141,12 +193,14 @@ def test_marks_reveal_contacts_and_private_groups_are_scoped():
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 def test_provider_requests_and_reasoning_parser(provider):
+    system_prompt = "Choose an action and observe the consequences."
+
     def respond(request):
         data = json.loads(request.content)
         assert request.url.host in ("api.openai.com", "api.anthropic.com")
         if provider == "openai":
             assert request.headers["authorization"] == "Bearer test-key"
-            assert data["instructions"] == SYSTEM_PROMPT
+            assert data["instructions"] == system_prompt
             assert data["store"] is False
             assert "answer_signal" not in data["input"]
             return httpx.Response(200, json={
@@ -157,7 +211,7 @@ def test_provider_requests_and_reasoning_parser(provider):
                 ],
             })
         assert request.headers["x-api-key"] == "test-key"
-        assert data["system"] == SYSTEM_PROMPT
+        assert data["system"] == system_prompt
         assert "answer_signal" not in data["messages"][0]["content"]
         return httpx.Response(200, json={
             "usage": {"input_tokens": 55, "output_tokens": 32},
@@ -167,7 +221,7 @@ def test_provider_requests_and_reasoning_parser(provider):
     async def check():
         view = get_view(create_run(6, 1, "model", 0), "01")
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-            raw, stats = await hosted_action(http, provider, "test-key", view, True)
+            raw, stats = await hosted_action(http, provider, "test-key", view, True, system_prompt=system_prompt)
         assert json.loads(raw) == {"action": "wait"}
         assert stats["reasoning"] == "A summary."
 
@@ -199,6 +253,70 @@ def test_observer_api_hides_keys_and_persists_signals_on_restart(tmp_path, monke
         assert data["state"]["signals"] == 1
         assert not data["state"]["agents"][-1]["connected"]
         assert data["state"]["deadline"] > time.time()
+
+
+def test_creation_sets_fixed_prompts_and_logs_the_prompt_sent(tmp_path, monkeypatch):
+    from terrarium.inference import Inference
+    from terrarium.server import take_round
+    from terrarium.storage import Storage
+    from terrarium.world import remaining_agents
+
+    async def dormant(*args):
+        await asyncio.Event().wait()
+
+    path = tmp_path / "prompts.sqlite3"
+    local_prompt = "  Record a note if you find something interesting.\n"
+    guest_prompt = "Observe changes before moving."
+    key = "unused-openrouter-key"
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
+        assert client.post("/api/runs", json={"width": 31}).status_code == 422
+        assert client.post("/api/runs", json={"height": 257}).status_code == 422
+        start = client.post("/api/runs", json={
+            "width": 100, "height": 56, "reasoning": False,
+            "local": [
+                {"model": "qwen:9b", "system_prompt": local_prompt},
+                {"model": "qwen:9b", "system_prompt": "  "},
+            ],
+        })
+        assert start.status_code == 200
+        state = start.json()
+        assert (state["width"], state["height"]) == (100, 56)
+        guest = {"run_id": state["id"], "provider": "openrouter", "api_key": key}
+        assert client.post("/api/guests", json={**guest, "system_prompt": guest_prompt}).status_code == 200
+        assert client.post("/api/guests", json=guest).status_code == 200
+        assert client.post("/api/guests", json={**guest, "reconnect": "03", "system_prompt": "Overwrite"}).status_code == 422
+        assert client.post("/api/guests", json={**guest, "reconnect": "03"}).status_code == 200
+
+    sent = []
+
+    def respond(request):
+        system, observation = json.loads(request.content)["messages"]
+        assert system["role"] == "system"
+        assert local_prompt not in observation["content"] and guest_prompt not in observation["content"]
+        sent.append(system["content"])
+        message = {"content": '{"action":"wait"}'}
+        if request.url.host == "openrouter.ai":
+            return httpx.Response(200, json={"choices": [{"message": message}]})
+        return httpx.Response(200, json={"message": message})
+
+    async def simulate_two_rounds(store):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            inference = Inference(http, "ollama", 11434, "default")
+            for _ in range(2):
+                run = store.load()
+                await take_round(store, inference, path, {"03": key, "04": key}, run, remaining_agents(run))
+
+    store = Storage(path)
+    try:
+        asyncio.run(simulate_two_rounds(store))
+        observations = [item for item in store.events(state["id"]) if item["kind"] == "observation"]
+        expected = {"01": local_prompt, "02": SYSTEM_PROMPT, "03": guest_prompt, "04": SYSTEM_PROMPT}
+        assert {item["agent"]: item["system"] for item in observations} == expected
+        assert sorted(sent) == sorted(expected[item["agent"]] for item in observations)
+        assert key not in json.dumps(store.events(state["id"]))
+    finally:
+        store.close()
 
 
 def test_local_reasoning_fallback_counts_both_attempts_and_commits_once(tmp_path, monkeypatch):
@@ -613,6 +731,8 @@ def test_all_hosted_agents_dispatch_together_even_with_one_local_slot(tmp_path, 
 
 @pytest.mark.parametrize("provider", ["gemini", "xai"])
 def test_gemini_and_grok_requests_keep_credentials_and_reasoning_separate(provider):
+    system_prompt = "Pause and choose your next action."
+
     def respond(request):
         data = json.loads(request.content)
         assert "tools" not in data
@@ -621,7 +741,7 @@ def test_gemini_and_grok_requests_keep_credentials_and_reasoning_separate(provid
             assert str(request.url) == "https://generativelanguage.googleapis.com/v1beta/interactions"
             assert request.headers["x-goog-api-key"] == "test-key"
             assert data["model"] == "gemini-4-neon"
-            assert data["system_instruction"] == SYSTEM_PROMPT
+            assert data["system_instruction"] == system_prompt
             assert data["response_format"]["schema"]["properties"]["action"]["enum"]
             assert data["generation_config"]["thinking_summaries"] == "auto"
             return httpx.Response(200, json={
@@ -634,7 +754,7 @@ def test_gemini_and_grok_requests_keep_credentials_and_reasoning_separate(provid
         assert str(request.url) == "https://api.x.ai/v1/responses"
         assert request.headers["authorization"] == "Bearer test-key"
         assert data["model"] == "grok-4.7"
-        assert data["input"][0]["content"] == SYSTEM_PROMPT
+        assert data["input"][0]["content"] == system_prompt
         assert data["text"]["format"]["schema"]["properties"]["action"]["enum"]
         return httpx.Response(200, json={
             "usage": {"input_tokens": 78, "output_tokens": 22},
@@ -648,7 +768,7 @@ def test_gemini_and_grok_requests_keep_credentials_and_reasoning_separate(provid
         chosen = {"gemini": "models/gemini-4-neon", "xai": "grok-4.7"}[provider]
         view = get_view(create_run(6, 1, "model", 0), "01")
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-            raw, stats = await hosted_action(http, provider, "test-key", view, True, chosen)
+            raw, stats = await hosted_action(http, provider, "test-key", view, True, chosen, system_prompt=system_prompt)
         assert json.loads(raw) == {"action": "wait"}
         assert stats["reasoning"] == "A summary."
         assert stats["input"] == 78
@@ -730,12 +850,16 @@ def test_mixed_local_lineup_and_supported_provider_api_lineup(tmp_path, monkeypa
         assert [agent["model"] for agent in local["agents"]] == ["small-one", "small-one", "small-two"]
         assert client.post(f'/api/runs/{local["id"]}/end').status_code == 200
         hosted = client.post("/api/runs", json={"mode": "api", "hosted": [
-            {"provider": provider, "model": "custom-" + provider, "api_key": "mock-api-key"}
+            {"provider": provider, "model": "custom-" + provider, "api_key": "mock-api-key",
+             "system_prompt": "Look around." if provider == "openai" else None}
             for provider in ("openai", "anthropic", "gemini", "xai", "openrouter")
         ]}).json()
         assert len(hosted["agents"]) == 5
         assert {agent["provider"] for agent in hosted["agents"]} == {"openai", "anthropic", "gemini", "xai", "openrouter"}
         assert "mock-api-key" not in json.dumps(hosted)
+        exported = client.get(f'/api/runs/{hosted["id"]}/export').text
+        prompts = json.loads(exported.splitlines()[0])["system_prompts"]
+        assert prompts == {"01": "Look around.", **{agent: SYSTEM_PROMPT for agent in ("02", "03", "04", "05")}}
 
 
 

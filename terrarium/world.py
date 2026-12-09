@@ -4,10 +4,10 @@ import secrets
 from itertools import combinations
 
 from . import social, workspace
+from .habitat import HEIGHT, WIDTH, dimensions
 
-WIDTH = 64
-HEIGHT = 40
 DEFAULT_SEED = 41
+VISION_RADIUS = 1
 SITES = [(x, y) for y in (6, 20, 34) for x in (8, 24, 40, 56)]
 SYSTEM_PROMPT = "Choose one action."
 ACTION_HELP = {
@@ -74,6 +74,10 @@ def new_agent(x, y, joined=1, provider=None, budget=0, model=None):
     }
 
 
+def spawn_sites(width, height):
+    return [(round(x * width / WIDTH), round(y * height / HEIGHT)) for x, y in SITES]
+
+
 def add_agent(run, provider, budget, model=None):
     used = {(agent["x"], agent["y"]) for agent in run["agents"].values()}
     marked = {(mark["x"], mark["y"]) for mark in run["marks"].values()}
@@ -82,7 +86,7 @@ def add_agent(run, provider, budget, model=None):
     def clearance(site):
         return min(abs(x - site[0]) + abs(y - site[1]) for x, y in used)
 
-    sites = [site for site in SITES if site not in origins | marked and clearance(site) >= 8]
+    sites = [site for site in spawn_sites(*dimensions(run)) if site not in origins | marked and clearance(site) >= 8]
     if not sites:
         return None
     agent = f"{len(run['agents']) + 1:02}"
@@ -91,12 +95,14 @@ def add_agent(run, provider, budget, model=None):
     return agent
 
 
-def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2):
-    sites = SITES.copy()
+def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2, *, width=WIDTH, height=HEIGHT):
+    sites = spawn_sites(width, height)
     random.Random(seed).shuffle(sites)
     agents = {f"{i + 1:02}": new_agent(x, y) for i, (x, y) in enumerate(sites[:count])}
     return {
-        "seed": seed, "mode": mode, "parallel": parallel, "local_slots": local_slots, "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
+        "seed": seed, "width": width, "height": height, "vision_radius": VISION_RADIUS,
+        "mode": mode, "parallel": parallel, "local_slots": local_slots,
+        "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
         "files": {}, "signal_count": 0, "round": 1, "cursor": 0, "turns": 0, "attempts": 0,
         "started": now, "deadline": now + SECONDS, "status": "running",
         "reason": "", "epoch": 0, "errors": 0,
@@ -147,7 +153,8 @@ def membership(run, agent):
 def choices(run, agent):
     person = run["agents"][agent]
     x, y = person["x"], person["y"]
-    steps = [name for name, (dx, dy) in DIRECTIONS.items() if 0 <= x + dx < WIDTH and 0 <= y + dy < HEIGHT]
+    width, height = dimensions(run)
+    steps = [name for name, (dx, dy) in DIRECTIONS.items() if 0 <= x + dx < width and 0 <= y + dy < height]
     contacts = person["contacts"]
     marks = [ref for ref, _ in mark_at(run, agent)]
     groups = membership(run, agent)
@@ -195,6 +202,27 @@ def mark_preview(item):
     return {**item, "text": text[:MARK_PREVIEW_CHARS], "truncated": True}
 
 
+def nearby_agents(run, agent):
+    radius = run.get("vision_radius", 0)
+    if not radius:
+        return []
+    person = run["agents"][agent]
+    nearby = []
+    for other in round_agents(run):
+        if other == agent:
+            continue
+        target = run["agents"][other]
+        dx, dy = target["x"] - person["x"], target["y"] - person["y"]
+        if max(abs(dx), abs(dy)) <= radius:
+            vertical = "north" if dy < 0 else "south" if dy > 0 else ""
+            horizontal = "west" if dx < 0 else "east" if dx > 0 else ""
+            entry = {"offset_from_you": [dx, dy], "direction": vertical + horizontal or "here"}
+            if other in person["contacts"]:
+                entry["id"] = other
+            nearby.append(entry)
+    return nearby
+
+
 def observe(run, agent, options):
     person = run["agents"][agent]
     origin_x, origin_y = person["origin"]
@@ -214,7 +242,8 @@ def observe(run, agent, options):
     }
     marks = [mark_preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
-        ("marks", marks), ("memory", person["notes"][-6:]), ("messages", inbox[-6:]),
+        ("nearby_agents", nearby_agents(run, agent)), ("marks", marks),
+        ("memory", person["notes"][-6:]), ("messages", inbox[-6:]),
         ("groups", group_view(run, agent)), ("signals", signals),
     ):
         if value:
@@ -267,7 +296,8 @@ def contact(run, first, second):
 
 def tile_encounters(run):
     encounters = []
-    for (first, a), (second, b) in combinations(run["agents"].items(), 2):
+    for first, second in combinations(round_agents(run), 2):
+        a, b = run["agents"][first], run["agents"][second]
         if (a["x"], a["y"]) != (b["x"], b["y"]) or not contact(run, first, second):
             continue
         for agent, other in ((first, second), (second, first)):
@@ -376,10 +406,11 @@ def observer_state(run):
     if not run:
         return {"width": WIDTH, "height": HEIGHT, "seed": DEFAULT_SEED, "status": "ready", "agents": [], "marks": [],
                 "round": 0, "turns": 0, "attempts": 0, "groups": [], "signals": 0, "reason": "", "board": {"open": False, "members": []}, "group_links": []}
+    width, height = dimensions(run)
     return {
         **{key: run[key] for key in ("id", "seed", "mode", "round", "turns", "attempts", "status", "reason", "started", "deadline", "reasoning")},
-        "width": WIDTH,
-        "height": HEIGHT,
+        "width": width,
+        "height": height,
         "parallel": run.get("parallel", False),
         "local_slots": run.get("local_slots", 1),
         "agents": [

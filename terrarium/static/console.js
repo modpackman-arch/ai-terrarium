@@ -52,7 +52,7 @@ function valueAt(x, y) {
 }
 
 function paintTerrain(w, h) {
-  const key = [state.seed, w, h].join("/");
+  const key = [state.seed, state.width, state.height, w, h].join("/");
   if (key === terrainKey) return;
   terrainKey = key;
   background.width = w;
@@ -381,6 +381,7 @@ function update(payload) {
   const open = ["running", "paused"].includes(state.status);
   const tags = {ready: "FIELD PREVIEW", running: "LIVE RUN", paused: "PAUSED", finished: "RUN ENDED"};
   el("map-status").textContent = tags[state.status];
+  canvas.parentElement.style.setProperty("--map-ratio", state.width + " / " + state.height);
   el("map-info").textContent = state.width + " × " + state.height + " cells · Seed " + state.seed;
   el("run-name").textContent = state.id ? "RUN " + String(state.id).padStart(3, "0") + (({demo: " / SCRIPTED DEMO", api: " / API ONLY", model: " / LOCAL MODEL"}[state.mode] || "")) : "OBSERVATION LAB";
   el("agent-count").textContent = state.agents.length;
@@ -518,6 +519,7 @@ function localProfiles() {
   return [...el("local-starters").children].map(row => ({
     model: row.querySelector('[data-local="model"]').value.trim(),
     count: Number(row.querySelector('[data-local="count"]').value),
+    system_prompt: row.querySelector('[data-local="prompt"]').value,
   }));
 }
 
@@ -526,14 +528,14 @@ function setRunMode() {
   if (mode === "api" && !el("starters").children.length) addStarter();
   if (mode === "model" && !el("local-starters").children.length) addLocal();
   el("local-setup").hidden = mode !== "model";
-  for (const field of el("local-starters").querySelectorAll("input,select")) field.disabled = mode !== "model";
+  for (const field of el("local-starters").querySelectorAll("input,select,textarea")) field.disabled = mode !== "model";
   el("add-local").disabled = el("local-starters").children.length >= 10;
   el("api-setup").hidden = mode !== "api";
   el("initial-field").hidden = mode !== "demo";
   el("slots-field").hidden = mode !== "model" || el("schedule").value !== "parallel";
   el("initial").disabled = mode !== "demo";
   el("slots").disabled = el("slots-field").hidden;
-  for (const field of el("starters").querySelectorAll("input,select")) field.disabled = mode !== "api";
+  for (const field of el("starters").querySelectorAll("input,select,textarea")) field.disabled = mode !== "api";
   el("add-starter").disabled = el("starters").children.length >= 12;
 }
 
@@ -541,7 +543,7 @@ function hostedProfiles() {
   return [...el("starters").children].map(row => {
     const value = field => row.querySelector('[data-field="' + field + '"]').value;
     return {provider: value("provider"), model: value("model").trim(), api_key: value("key"),
-            budget: Number(value("budget")), count: Number(value("count"))};
+            budget: Number(value("budget")), count: Number(value("count")), system_prompt: value("prompt")};
   });
 }
 
@@ -555,6 +557,9 @@ function guestDialog(agent = null) {
   el("guest-model").disabled = Boolean(agent);
   el("guest-lookup").hidden = Boolean(agent);
   el("budget-field").hidden = Boolean(agent);
+  el("guest-prompt-field").hidden = Boolean(agent);
+  el("guest-prompt").disabled = Boolean(agent);
+  el("guest-prompt").value = "";
   el("guest-error").textContent = "";
   el("key").value = "";
   el("guest-dialog").showModal();
@@ -627,6 +632,7 @@ el("run-form").onsubmit = async event => {
   try {
     const next = await api("/api/runs", {
       mode: el("mode").value, seed: Number(el("seed").value),
+      width: Number(el("map-width").value), height: Number(el("map-height").value),
       agents: Number(el("initial").value), reasoning: el("reason").checked,
       parallel: el("schedule").value === "parallel", local_slots: Number(el("slots").value),
       hosted: el("mode").value === "api" ? hostedProfiles() : [],
@@ -645,6 +651,7 @@ el("guest-form").onsubmit = async event => {
     const next = await api("/api/guests", {
       run_id: state.id, provider: el("provider").value, api_key: el("key").value,
       model: el("guest-model").value.trim(), budget: Number(el("budget").value), reconnect,
+      ...(reconnect ? {} : {system_prompt: el("guest-prompt").value}),
     });
     update({state: next});
     el("guest-dialog").close();
