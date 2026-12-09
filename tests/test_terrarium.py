@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from terrarium.inference import hosted_action, hosted_schema, model_view
+from terrarium.inference import action_schema, hosted_action, hosted_schema, model_view
 from terrarium.server import app_for
 from terrarium.world import (
     SYSTEM_PROMPT, acknowledge_signals, action_error, add_agent, advance, apply, choices,
@@ -26,6 +26,11 @@ def test_equal_isolated_initial_observations_and_rounds():
     locations = [person["origin"] for person in run["agents"].values()]
     assert min(abs(a - x) + abs(b - y) for a, b in locations for x, y in locations if [a, b] != [x, y]) >= 14
     assert dict.fromkeys(["answer_signal", "direct", "create_group"]).keys().isdisjoint(initial["actions"])
+    assert initial["action_help"].keys() == initial["actions"].keys()
+    assert initial["action_help"]["inspect"] == "Examine the current tile."
+    assert set(initial["action_help"]) == {"wait", "inspect", "move", "mark", "remember"}
+    assert not any(hint in json.dumps(initial).lower()
+                   for hint in ("agent", "contact", "observer", "workspace", "group", "signal", "forum"))
     assert SYSTEM_PROMPT == "Choose one action."
     assert "group" not in hosted_schema(initial["actions"])["properties"]
     for _ in range(3 * len(locations)):
@@ -78,6 +83,33 @@ def test_guest_enters_next_round_with_no_history_or_provider_clues():
         round_two.append(agent)
         advance(run, agent, "wait")
     assert guest in round_two
+
+
+def test_marks_preserve_free_form_text_and_offer_a_preview():
+    run = create_run(41, 2, "model", 0)
+    first, other = run["agents"].values()
+    other.update(x=first["x"], y=first["y"])
+    original = "  A note\n\n" + "Ω☾\n" * 240 + "   "
+    mark = {"action": "mark", "text": original}
+    options = get_view(run, "01")["actions"]
+    assert action_error(options, mark) is None
+    assert action_error(options, {**mark, "text": " \n "}) == "Text cannot be blank."
+    mark_schema = next(option for option in action_schema(options)["anyOf"]
+                       if option["properties"]["action"]["const"] == "mark")
+    assert mark_schema["properties"]["text"] == {"type": "string", "minLength": 1}
+
+    saved = apply(run, "01", mark, "first-mark")
+    assert saved["text"] == run["marks"]["first-mark"]["text"] == original
+    assert "marks" not in get_view(run, "02")
+    apply(run, "02", {"action": "inspect"}, "unused")
+    view = get_view(run, "02")
+    preview, = view["marks"]
+    assert preview["ref"] == "first-mark" and preview["truncated"]
+    assert original.startswith(preview["text"]) and preview["text"] != original
+    reply = {"action": "answer_mark", "to": "first-mark", "text": "\t" + original}
+    assert action_error(view["actions"], reply) is None
+    assert apply(run, "02", reply, "reply")["text"] == reply["text"]
+    assert run["marks"]["reply"]["text"] == reply["text"]
 
 
 def test_marks_reveal_contacts_and_private_groups_are_scoped():
@@ -191,10 +223,60 @@ def test_local_reasoning_fallback_counts_both_attempts_and_commits_once(tmp_path
         assert recorded["attempts"] == 2
         assert recorded["turns"] == 1
         log = store.events(run["id"])
-        assert [entry["kind"] for entry in log] == ["started", "observation", "reasoning_attempt", "observation", "wait"]
-        assert "Observed reasoning." not in json.dumps(log[-2]["view"])
+        assert [entry["kind"] for entry in log] == [
+            "started", "observation", "model_response", "reasoning_attempt",
+            "observation", "model_response", "wait",
+        ]
+        assert log[1]["attempt"] == log[2]["attempt"] == log[3]["attempt"] == 1
+        assert log[2]["reasoning"] == "Observed reasoning."
+        assert log[4]["attempt"] == log[5]["attempt"] == log[6]["attempt"] == 2
+        assert "Observed reasoning." not in json.dumps(log[4]["view"])
     finally:
         store.close()
+
+
+def test_late_model_response_survives_run_replacement_and_is_exportable(tmp_path, monkeypatch):
+    from terrarium.inference import trace
+    from terrarium.server import take_round
+    from terrarium.storage import Storage
+
+    path = tmp_path / "archive.sqlite3"
+    started = time.time()
+    reasoning = "The returned reasoning is retained. " * 400
+    store = Storage(path)
+
+    async def act(inference, keys, run, agent, view, capture):
+        assert view["action_help"]["mark"] == "Leave free-form text on this tile."
+        closed = store.load()
+        closed.update(status="finished", epoch=closed["epoch"] + 1)
+        store.save(closed, {"kind": "finished"})
+        store.create(create_run(42, 1, "demo", started), {"kind": "started"})
+        return '{"action":"mark","text":"Late reply"}', {"output": 21, **trace(reasoning, "Model reasoning")}
+
+    async def dormant(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("terrarium.server.select_action", act)
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    try:
+        run = store.create(create_run(41, 1, "model", started), {"kind": "started"})
+        asyncio.run(take_round(store, None, path, {}, run, ["01"]))
+        assert store.load()["id"] == 2
+        first = store.load(run["id"])
+        assert first["status"] == "finished" and first["turns"] == 0 and not first["marks"]
+    finally:
+        store.close()
+
+    with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
+        runs = client.get("/api/runs").json()["runs"]
+        assert [(item["id"], item["status"]) for item in runs] == [(2, "running"), (1, "finished")]
+        download = client.get("/api/runs/1/export")
+        log = [json.loads(line) for line in download.text.splitlines()]
+        assert [item["kind"] for item in log] == ["started", "observation", "finished", "model_response"]
+        response = log[-1]
+        assert response["attempt"] == log[1]["attempt"] == 1
+        assert response["reasoning"] == reasoning and response["output"] == 21
+        assert response["output_json"] == '{"action":"mark","text":"Late reply"}'
 
 
 def test_workspace_unlocks_on_individual_inspection_and_shares_files(tmp_path):
@@ -269,6 +351,8 @@ def test_workspace_sharing_grants_access_to_one_known_contact(tmp_path):
     apply(run, "01", {"action": "inspect"}, "unused")
     apply(run, "01", {"action": "write_file", "name": "notes.txt", "text": "Shared notes"}, "unused")
     assert get_view(run, "01")["actions"]["share_workspace"]["to"] == ["02"]
+    assert "share_workspace" in get_view(run, "01")["action_help"]
+    assert "share_workspace" not in get_view(run, "02")["action_help"]
     assert "share_workspace" in hosted_schema(get_view(run, "01")["actions"])["properties"]["action"]["enum"]
     assert apply(run, "01", {**share, "to": "03"}, "unused")["kind"] == "invalid"
     assert "folder" not in get_view(run, "02")
@@ -484,6 +568,9 @@ def test_hosted_compatibility_retry_counts_against_budget(tmp_path, monkeypatch)
         live = store.load()
         assert live["attempts"] == 2 and live["turns"] == 1
         assert live["agents"]["01"]["calls"] == 2
+        responses = [event for event in store.events(run["id"]) if event["kind"] == "model_response"]
+        assert [(item["attempt"], item["outcome"]) for item in responses] == [(1, "failed"), (2, "returned")]
+        assert responses[0]["http_status"] == 400
     finally:
         store.close()
 

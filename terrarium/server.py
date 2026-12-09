@@ -142,7 +142,7 @@ def compatibility_mode(provider, exc):
 class Decision:
     view: dict = field(default_factory=dict)
     action: object = None
-    metrics: dict = field(default_factory=dict)
+    attempt: int | None = None
     fault: str | None = None
     status: int | None = None
     offline: bool = False
@@ -154,6 +154,11 @@ async def select_turn(store, inference, path, keys, snapshot, agent, local_slots
         return await request_turn(store, inference, path, keys, snapshot, agent)
     async with local_slots:
         return await request_turn(store, inference, path, keys, snapshot, agent)
+
+
+def record_response(store, run_id, started, identity, **details):
+    duration = round((time.monotonic() - started) * 1000)
+    store.append_event(run_id, event("model_response", **identity, duration_ms=duration, **details))
 
 
 async def request_turn(store, inference, path, keys, snapshot, agent):
@@ -173,14 +178,20 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
         run["attempts"] += 1
         if provider:
             person["calls"] += 1
-        store.save(run, event("observation", agent=agent, round=run["round"], attempt=run["attempts"],
-                              system=SYSTEM_PROMPT, view=view, reasoning_requested=reasoning,
+        identity = {"agent": agent, "round": run["round"], "attempt": run["attempts"]}
+        store.save(run, event("observation", **identity,
+                              system=SYSTEM_PROMPT, view=view, reasoning_requested=reasoning, provider=provider,
                               model=person.get("model"), mode=person.get("wire_mode", "structured") if provider else None))
         start = time.monotonic()
         try:
             raw, stats = await select_action(inference, {agent: key} if provider else {}, run, agent, view, reasoning)
+        except asyncio.CancelledError:
+            record_response(store, run["id"], start, identity, outcome="cancelled")
+            raise
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
+            fault = f"Model endpoint returned HTTP {status}."
+            record_response(store, run["id"], start, identity, outcome="failed", text=fault, http_status=status)
             recovery = compatibility_mode(provider, exc) if provider and person.get("wire_mode", "structured") == "structured" else None
             current = still_running(store, snapshot)
             if not current:
@@ -189,19 +200,22 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
                 models = current.setdefault("local_no_thinking", [])
                 if agent_model not in models:
                     models.append(agent_model)
-                store.save(current, event("reasoning_unavailable", agent=agent, model=agent_model,
+                store.save(current, event("reasoning_unavailable", **identity, model=agent_model,
                                           text="This local model rejected thinking mode. Retrying its action."))
                 reasoning = False
                 continue
             if recovery and current["agents"][agent]["calls"] < person["budget"] and keys.get(agent) == key:
                 current["agents"][agent]["wire_mode"] = recovery
-                store.save(current, event("compatibility", agent=agent, text="Retrying this model with a compatible request format."))
+                store.save(current, event("compatibility", **identity, text="Retrying this model with a compatible request format."))
                 reasoning = False
                 continue
-            return Decision(fault=f"Model endpoint returned HTTP {status}.", status=status, key=key)
+            return Decision(fault=fault, attempt=identity["attempt"], status=status, key=key)
         except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError) as exc:
-            return Decision(fault=f"Model request failed ({type(exc).__name__}).", key=key)
+            fault = f"Model request failed ({type(exc).__name__})."
+            record_response(store, run["id"], start, identity, outcome="failed", text=fault)
+            return Decision(fault=fault, attempt=identity["attempt"], key=key)
 
+        record_response(store, run["id"], start, identity, outcome="returned", output_json=raw, **stats)
         if not (current := still_running(store, snapshot)):
             return None
         try:
@@ -213,13 +227,12 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
             action = None
         if provider and isinstance(action, dict):
             action = {name: value for name, value in action.items() if value is not None}
-        metrics = {"output_json": raw, "duration_ms": round((time.monotonic() - start) * 1000), **stats}
         if reasoning and not provider and attempt == 0 and action_error(view["actions"], action):
-            store.save(current, event("reasoning_attempt", agent=agent, text="No valid action in the thinking pass. Retrying for an action.",
-                                      **metrics))
+            store.save(current, event("reasoning_attempt", **identity,
+                                      text="No valid action in the thinking pass. Retrying for an action."))
             reasoning = False
             continue
-        return Decision(view=view, action=action, metrics=metrics, key=key)
+        return Decision(view=view, action=action, attempt=identity["attempt"], key=key)
     return None
 
 
@@ -244,7 +257,9 @@ def commit_turn(run, keys, agent, decision):
             result["board_change"] = change
         acknowledge_signals(run, agent, decision.view)
     advance(run, agent, result["kind"])
-    return {**result, "turn": run["turns"], **decision.metrics}
+    if decision.attempt is not None:
+        result["attempt"] = decision.attempt
+    return {**result, "turn": run["turns"]}
 
 
 def encounter_events(run):
@@ -522,6 +537,10 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         else:
             raise HTTPException(404, "Channel unavailable.")
         return {"messages": storage().channel_messages(run_id, kind, ref)}
+
+    @app.get("/api/runs")
+    async def runs():
+        return {"runs": storage().runs()}
 
     @app.get("/api/runs/{run_id}/export")
     async def export(run_id: int):

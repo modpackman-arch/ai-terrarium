@@ -35,6 +35,15 @@ class Storage:
             return None
         return {**json.loads(row["state"]), "id": row["id"], "log_bytes": row["log_bytes"]}
 
+    def runs(self):
+        rows = self.db.execute("""
+            SELECT id, json_extract(state, '$.started') AS started,
+                   json_extract(state, '$.mode') AS mode, json_extract(state, '$.status') AS status,
+                   json_extract(state, '$.turns') AS turns
+            FROM runs ORDER BY id DESC
+        """)
+        return [dict(row) for row in rows]
+
     def create(self, run, event):
         with self.db:
             cur = self.db.execute("INSERT INTO runs(state) VALUES ('{}')")
@@ -48,6 +57,13 @@ class Storage:
     def save_many(self, run, events):
         with self.db:
             self._write_many(run, events)
+
+    def append_event(self, run_id, event):
+        payload = encode(event)
+        with self.db:
+            self.db.execute("INSERT INTO events(run_id, event) VALUES (?, ?)", (run_id, payload))
+            self.db.execute("UPDATE runs SET log_bytes=log_bytes+? WHERE id=?",
+                            (len(payload.encode("utf-8")), run_id))
 
     def _write_many(self, run, events):
         payloads = [encode(event) for event in events]

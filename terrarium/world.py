@@ -10,10 +10,37 @@ HEIGHT = 40
 DEFAULT_SEED = 41
 SITES = [(x, y) for y in (6, 20, 34) for x in (8, 24, 40, 56)]
 SYSTEM_PROMPT = "Choose one action."
+ACTION_HELP = {
+    "wait": "Stay in place.",
+    "inspect": "Examine the current tile.",
+    "move": "Move one tile in the chosen direction.",
+    "mark": "Leave free-form text on this tile.",
+    "remember": "Save a note for later.",
+    "answer_mark": "Reply to a mark you found.",
+    "direct": "Send a private message to a contact.",
+    "create_group": "Create a private group with the chosen name.",
+    "group_post": "Send a message to your group.",
+    "leave_group": "Leave a group you belong to.",
+    "invite": "Invite a contact to your group.",
+    "join_group": "Accept a group invitation.",
+    "share_group": "Tell a contact about your group.",
+    "invite_group": "Invite a known group to link with yours.",
+    "accept_group": "Accept a link between groups.",
+    "bridge_post": "Send a message to both linked groups.",
+    "post_public": "Post a message on the public forum.",
+    "answer_signal": "Reply to the received signal.",
+    "share_workspace": "Give a contact access to the workspace.",
+    "write_file": "Create or replace a shared text file.",
+    "read_file": "Read one page of a shared text file.",
+    "append_file": "Add text to an existing shared file.",
+}
 DIRECTIONS = {"north": (0, -1), "east": (1, 0), "south": (0, 1), "west": (-1, 0)}
 MAX_NOTES = 24
 MAX_INBOX = 32
 MAX_FIELD = 240
+MARK_PREVIEW_CHARS = 512
+MARK_ACTIONS = {"mark", "answer_mark"}
+FREE_TEXT = "any nonblank text"
 MAX_SIGNAL = 500
 MAX_LOCAL_AGENTS = 10
 MAX_AGENTS = len(SITES)
@@ -125,10 +152,10 @@ def choices(run, agent):
     marks = [ref for ref, _ in mark_at(run, agent)]
     groups = membership(run, agent)
     invites = invite_list(run, agent)
-    options = {"wait": {}, "inspect": {}, "move": {"direction": steps}, "mark": {"text": MAX_FIELD},
+    options = {"wait": {}, "inspect": {}, "move": {"direction": steps}, "mark": {"text": FREE_TEXT},
                "remember": {"text": MAX_FIELD}}
     if marks:
-        options["answer_mark"] = {"to": marks, "text": MAX_FIELD}
+        options["answer_mark"] = {"to": marks, "text": FREE_TEXT}
     if contacts:
         options["direct"] = {"to": contacts, "text": MAX_FIELD}
         if sum(len(g["members"]) for g in run["groups"].values()) < 120 and len(run["groups"]) < 24:
@@ -161,12 +188,19 @@ def visible_signals(person):
     return seen[-1:] + ([pending] if pending else [])
 
 
+def mark_preview(item):
+    text = item["text"]
+    if len(text) <= MARK_PREVIEW_CHARS:
+        return item
+    return {**item, "text": text[:MARK_PREVIEW_CHARS], "truncated": True}
+
+
 def observe(run, agent, options):
     person = run["agents"][agent]
     origin_x, origin_y = person["origin"]
     x, y = person["x"], person["y"]
     inbox = [
-        item for item, group in person["inbox"]
+        mark_preview(item) if item.get("via") == "mark" else item for item, group in person["inbox"]
         if not group or agent in run["groups"][group]["members"]
     ]
     # Signal records are stored separately, so other activity cannot crowd out a
@@ -176,8 +210,9 @@ def observe(run, agent, options):
         "location": [x - origin_x, y - origin_y],
         "terrain": ground(run["seed"], x, y) if [x, y] != person["origin"] else "meadow",
         "actions": options,
+        "action_help": {name: ACTION_HELP[name] for name in options},
     }
-    marks = [{"ref": ref, "text": mark["text"]} for ref, mark in mark_at(run, agent)]
+    marks = [mark_preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
         ("marks", marks), ("memory", person["notes"][-6:]), ("messages", inbox[-6:]),
         ("groups", group_view(run, agent)), ("signals", signals),
@@ -258,6 +293,8 @@ def action_error(options, action):
             return "Unknown reference or direction."
         if isinstance(rules, int) and not 0 < len(value.strip()) <= rules:
             return "Text outside allowed length."
+        if rules == FREE_TEXT and not value.strip():
+            return "Text cannot be blank."
     return None
 
 
@@ -268,7 +305,9 @@ def apply(run, agent, action, ref):
         return social.apply(run, agent, action, ref)
     if kind in workspace.ACTIONS:
         return workspace.act(run, agent, person, action)
-    text = action.get("text", "").strip()
+    text = action.get("text", "")
+    if kind not in MARK_ACTIONS:
+        text = text.strip()
     event = {"kind": kind, "agent": agent}
     if text:
         event["text"] = text
@@ -286,7 +325,7 @@ def apply(run, agent, action, ref):
         event["marks"] = person["sight"]
         if workspace.discover(run, person):
             event["workspace_found"] = True
-    elif kind in ("mark", "answer_mark"):
+    elif kind in MARK_ACTIONS:
         add_mark(run, agent, text, ref)
         event["ref"] = ref
         if kind == "answer_mark":

@@ -17,7 +17,7 @@
     </a>
     <div class="top-actions">
       <span class="online" id="connection"><i></i> Connecting</span>
-      <a class="button subtle" id="export" hidden>Export log <span aria-hidden="true">↓</span></a>
+      <button class="button subtle" id="run-logs" hidden>Run logs</button>
       <button class="button secondary" id="play-pause" hidden>Pause</button>
       <button class="button secondary" id="end" hidden>End run</button>
       <button class="button primary" id="new-run">New run <span aria-hidden="true">↗</span></button>
@@ -109,6 +109,16 @@
       </div>
     </div>
   </main>
+
+  <dialog id="logs-dialog">
+    <form method="dialog">
+      <div class="dialog-head"><h2>Run logs</h2><button type="button" class="button close" data-close="logs-dialog" aria-label="Close">×</button></div>
+      <label for="saved-runs">Run</label>
+      <select id="saved-runs" disabled></select>
+      <p id="logs-status" role="status" class="hint"></p>
+      <a id="export" class="button primary wide" hidden>Export JSONL <span aria-hidden="true">↓</span></a>
+    </form>
+  </dialog>
 
   <dialog id="run-dialog">
     <form id="run-form">

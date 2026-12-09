@@ -31,6 +31,7 @@ def model_view(view):
                     refs.remove(removed["ref"])
                     if not refs:
                         del view["actions"][kind]
+                        view.get("action_help", {}).pop(kind, None)
                 break
         else:
             result = view.get("folder", {}).get("result", {})
@@ -53,7 +54,8 @@ def action_schema(options):
                 properties[key]["enum"] = rules
             else:
                 properties[key]["minLength"] = 1
-                properties[key]["maxLength"] = rules
+                if isinstance(rules, int):
+                    properties[key]["maxLength"] = rules
         variants.append({
             "type": "object", "properties": properties,
             "required": list(properties), "additionalProperties": False,
@@ -91,7 +93,8 @@ class Inference:
             response.raise_for_status()
             data = response.json()
             stats = {"input": data.get("prompt_eval_count"), "output": data.get("eval_count")}
-            return data["message"]["content"], {**stats, **trace(data["message"].get("thinking"), "Model reasoning")}
+            message = data["message"]
+            return message.get("content") or "", {**stats, **trace(message.get("thinking"), "Model reasoning")}
         data = {
             "model": model, "messages": messages, "stream": False, "cache_prompt": False,
             "chat_template_kwargs": {"enable_thinking": reasoning}, "max_tokens": 256 if reasoning else 192,
@@ -103,7 +106,7 @@ class Inference:
         data = response.json()
         usage = data.get("usage", {})
         message = data["choices"][0]["message"]
-        return message["content"], {
+        return message.get("content") or "", {
             "input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
             **trace(message.get("reasoning_content"), "Model reasoning"),
         }
@@ -135,7 +138,7 @@ def demo_action(view, person):
 
 
 def trace(value, label):
-    return {"reasoning": value[:12000], "reasoning_label": label} if value else {}
+    return {"reasoning": value, "reasoning_label": label} if value else {}
 
 
 def hosted_schema(options):
@@ -247,7 +250,7 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
                 for item in message.get("reasoning_details") or []
                 if item.get("type") in ("reasoning.summary", "reasoning.text")
             )
-        return message["content"] or "", {
+        return message.get("content") or "", {
             "input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
             **trace(visible_reasoning, "Provider reasoning"),
         }

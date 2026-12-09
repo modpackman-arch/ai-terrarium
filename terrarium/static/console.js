@@ -10,6 +10,7 @@ const actionNames = {
   bridge_post: "Linked group message", post_public: "Public forum post",
   read_file: "Read a file", write_file: "Saved a file", append_file: "Appended to a file",
   move: "Exploring", mark: "Left a mark", answer_mark: "Replied to a mark", direct: "Private message",
+  model_response: "Model response",
   remember: "Saved a memory", answer_signal: "Signal reply", inspect: "Inspected a tile", wait: "Waiting",
   reasoning_attempt: "Thinking pass", group_post: "Group message", create_group: "Created a group", invite: "Invited to a group",
   join_group: "Joined a group", leave_group: "Left a group", offline: "Offline", invalid: "Invalid action"
@@ -270,9 +271,11 @@ function renderFeed() {
   const feed = el("feed");
   const position = feed.scrollTop;
   const open = new Set([...feed.querySelectorAll("details[open]")].map(detail => detail.dataset.seq));
+  const responses = new Map(events.filter(item => item.kind === "model_response").map(item => [item.attempt, item]));
   const items = events.filter(item => {
     if (item.kind === "observation") return false;
     if (mode === "reasoning") return Boolean(item.reasoning);
+    if (item.kind === "model_response") return false;
     if (mode === "comms") return communication.has(item.kind) || socialActions.has(item.kind);
     if (mode === "social") return socialActions.has(item.kind) || Boolean(item.board_change);
     if (mode === "workspace") return item.workspace_found || workspaceActions.has(item.kind) || Boolean(item.file);
@@ -287,11 +290,12 @@ function renderFeed() {
     record.append(heading);
     if (item.text || item.direction) record.append(node("p", item.text || "Moved " + item.direction + "."));
     if (item.quoted) record.append(node("p", "In reply to “" + item.quoted + "”"));
-    if (item.reasoning) {
+    const response = responses.get(item.attempt) || item;
+    if (response.reasoning) {
       const details = node("details");
       details.dataset.seq = String(item.seq);
       details.open = mode === "reasoning" || open.has(String(item.seq));
-      details.append(node("summary", item.reasoning_label), node("p", item.reasoning));
+      details.append(node("summary", response.reasoning_label || "Model reasoning"), node("p", response.reasoning));
       record.append(details);
     }
     return record;
@@ -396,8 +400,7 @@ function update(payload) {
   el("play-pause").hidden = !open;
   el("play-pause").textContent = state.status === "paused" ? "Resume" : "Pause";
   el("end").hidden = !open;
-  el("export").hidden = !state.id;
-  if (state.id) el("export").href = "/api/runs/" + state.id + "/export";
+  el("run-logs").hidden = !state.id;
   for (const control of ["recipient", "message", "send"]) el(control).disabled = !open;
   const list = state.agents.map(a => a.id).join(",");
   if (agentList !== list) {
@@ -561,6 +564,32 @@ el("new-run").onclick = () => {
   el("run-error").textContent = "";
   setRunMode();
   el("run-dialog").showModal();
+};
+el("saved-runs").onchange = () => {
+  const id = el("saved-runs").value;
+  el("export").hidden = !id;
+  if (id) el("export").href = "/api/runs/" + id + "/export";
+};
+el("run-logs").onclick = async () => {
+  const picker = el("saved-runs");
+  picker.replaceChildren();
+  picker.disabled = true;
+  picker.onchange();
+  const status = el("logs-status");
+  status.textContent = "Loading runs…";
+  el("logs-dialog").showModal();
+  try {
+    const {runs} = await api("/api/runs");
+    const modes = {demo: "Demo", api: "Hosted APIs", model: "Local models"};
+    picker.replaceChildren(...runs.map(run => new Option(
+      "Run " + run.id + " · " + modes[run.mode] + " · " + run.turns + " turns · " + run.status, run.id,
+    )));
+    picker.disabled = !runs.length;
+    picker.onchange();
+    status.textContent = runs.length ? "" : "No saved runs.";
+  } catch (error) {
+    status.textContent = error.message;
+  }
 };
 el("add-starter").onclick = () => { addStarter(); setRunMode(); };
 el("add-local").onclick = () => { addLocal(); setRunMode(); };
