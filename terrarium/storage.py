@@ -39,20 +39,33 @@ class Storage:
         with self.db:
             cur = self.db.execute("INSERT INTO runs(state) VALUES ('{}')")
             run.update(id=cur.lastrowid, log_bytes=0)
-            self._write(run, event)
+            self._write_many(run, [event])
         return run
 
     def save(self, run, event):
-        with self.db:
-            self._write(run, event)
+        self.save_many(run, [event])
 
-    def _write(self, run, event):
-        payload = encode(event)
-        self.db.execute("INSERT INTO events(run_id, event) VALUES (?, ?)", (run["id"], payload))
-        run["log_bytes"] += len(payload.encode("utf-8"))
+    def save_many(self, run, events):
+        with self.db:
+            self._write_many(run, events)
+
+    def _write_many(self, run, events):
+        payloads = [encode(event) for event in events]
+        self.db.executemany("INSERT INTO events(run_id, event) VALUES (?, ?)",
+                            [(run["id"], payload) for payload in payloads])
+        run["log_bytes"] += sum(len(payload.encode("utf-8")) for payload in payloads)
         state = {key: value for key, value in run.items() if key not in ("id", "log_bytes")}
         self.db.execute("UPDATE runs SET state=?, log_bytes=? WHERE id=?",
                         (encode(state), run["log_bytes"], run["id"]))
+
+    def channel_messages(self, run_id, kind, ref=None):
+        sql = "SELECT seq, event FROM events WHERE run_id=? AND json_extract(event, '$.kind')=?"
+        params = [run_id, kind]
+        if ref:
+            sql += " AND json_extract(event, ?)=?"
+            params.extend(["$.group" if kind == "group_post" else "$.link", ref])
+        return [{"seq": row["seq"], **json.loads(row["event"])}
+                for row in self.db.execute(sql + " ORDER BY seq", params)]
 
     def events(self, run_id, after=0, limit=100, last=False):
         order = "DESC" if last else "ASC"

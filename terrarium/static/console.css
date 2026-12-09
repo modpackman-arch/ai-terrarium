@@ -140,3 +140,15 @@ dialog form { display: grid; gap: 9px; }
 .document-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: space-between; padding: 8px 10px; color: var(--soft); font-size: 11px; }
 .document-meta strong { color: #e5efed; overflow-wrap: anywhere; }
 .workspace-document pre { margin: 0; padding: 10px; max-height: 175px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #d6e7e0; background: #0e191e; font: 12px/1.45 var(--mono); }
+
+#run-dialog { max-height: 90vh; overflow: auto; }
+.starter { margin: 9px 0; padding: 9px; border: 1px solid var(--border); border-radius: 8px; min-width: 0; }
+.starter legend { color: var(--accent); padding-inline: 4px; font-size: 11px; }
+.starter input, .starter select, #schedule, #slots { margin-top: 5px; }
+.model-lookup { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.channel-log { min-height: 110px; }
+.channels .select-label { flex: 0 1 44%; }
+@media (max-width: 690px) {
+  .channels { grid-row: 5; }
+  .workspace { grid-row: 6; }
+}

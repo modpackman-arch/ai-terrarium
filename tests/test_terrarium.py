@@ -170,7 +170,7 @@ def test_observer_api_hides_keys_and_persists_signals_on_restart(tmp_path, monke
 
 
 def test_local_reasoning_fallback_counts_both_attempts_and_commits_once(tmp_path, monkeypatch):
-    from terrarium.server import take_turn
+    from terrarium.server import take_round
     from terrarium.storage import Storage
 
     calls = []
@@ -185,7 +185,7 @@ def test_local_reasoning_fallback_counts_both_attempts_and_commits_once(tmp_path
     store = Storage(path)
     try:
         run = store.create(create_run(41, 1, "model", time.time()), {"kind": "started"})
-        asyncio.run(take_turn(store, None, path, {}, run, "01", None))
+        asyncio.run(take_round(store, None, path, {}, run, ["01"]))
         recorded = store.load()
         assert calls == [("01", True), ("01", False)]
         assert recorded["attempts"] == 2
@@ -250,3 +250,310 @@ def test_workspace_unlocks_only_on_individual_inspection_and_shares_files(tmp_pa
         assert get_view(saved, "02")["folder"]["result"]["page"] == 2
     finally:
         store.close()
+
+
+def test_group_invitation_introduces_members_and_forum_waits_for_every_pair():
+    from terrarium.social import update_board
+
+    run = create_run(41, 5, "model", 0)
+    apply(run, "01", {"action": "create_group", "text": "East"}, "east")
+    apply(run, "03", {"action": "create_group", "text": "West"}, "west")
+    run["groups"]["east"]["invited"].append("02")
+    run["groups"]["west"]["invited"].append("04")
+    apply(run, "02", {"action": "join_group", "group": "east"}, "unused")
+    apply(run, "04", {"action": "join_group", "group": "west"}, "unused")
+    assert get_view(run, "02")["actions"]["direct"]["to"] == ["01"]
+    apply(run, "01", {"action": "group_post", "group": "east", "text": "East-only note"}, "unused")
+    assert "invite_group" not in get_view(run, "01")["actions"]
+    run["agents"]["01"]["contacts"].append("03")
+    run["agents"]["03"]["contacts"].append("01")
+    apply(run, "03", {"action": "share_group", "group": "west", "to": "01"}, "unused")
+    invite = {"action": "invite_group", "group": "east", "target_group": "west"}
+    assert action_error(get_view(run, "01")["actions"], invite) is None
+    apply(run, "01", invite, "invitation")
+    accept = {"action": "accept_group", "invitation": "invitation"}
+    assert action_error(get_view(run, "05")["actions"], accept)
+    assert action_error(get_view(run, "04")["actions"], accept) is None
+    apply(run, "04", accept, "east-west")
+    assert set(run["agents"]["01"]["contacts"]) == {"02", "03", "04"}
+    assert "East-only note" not in json.dumps(get_view(run, "03"))
+    assert "post_public" not in get_view(run, "04")["actions"]
+    assert update_board(run) is None
+    apply(run, "02", {"action": "bridge_post", "link": "east-west", "text": "A shared note"}, "unused")
+    assert "A shared note" in json.dumps(get_view(run, "03"))
+    assert "A shared note" not in json.dumps(get_view(run, "05"))
+
+    for agent in ("01", "02", "03", "04"):
+        run["agents"][agent]["contacts"].append("05")
+        run["agents"]["05"]["contacts"].append(agent)
+    assert update_board(run) == "opened"
+    assert get_view(run, "05")["public_board"] == []
+    apply(run, "01", {"action": "post_public", "text": "Forum post"}, "unused")
+    assert get_view(run, "04")["public_board"][0]["text"] == "Forum post"
+    assert "group_post" in get_view(run, "04")["actions"]
+    late = add_agent(run, "openai", 2, "some-model")
+    assert "post_public" not in get_view(run, late)["actions"]
+    assert "public_board" not in get_view(run, late)
+
+
+def test_simultaneous_local_calls_share_one_snapshot_and_obey_slot_limit(tmp_path, monkeypatch):
+    from terrarium.server import take_round
+    from terrarium.storage import Storage
+    from terrarium.world import remaining_agents
+
+    running = 0
+    maximum = 0
+    seen = {}
+
+    async def act(inference, keys, run, agent, view, reasoning):
+        nonlocal running, maximum
+        running += 1
+        maximum = max(maximum, running)
+        seen[agent] = view
+        await asyncio.sleep(.005)
+        running -= 1
+        return '{"action":"mark","text":"A trace"}', {}
+
+    monkeypatch.setattr("terrarium.server.select_action", act)
+    path = tmp_path / "round.sqlite3"
+    store = Storage(path)
+    try:
+        run = create_run(41, 4, "model", time.time(), False, True, 2)
+        for agent in run["agents"].values():
+            agent.update(x=8, y=6)
+        store.create(run, {"kind": "started"})
+        order = remaining_agents(run)
+        asyncio.run(take_round(store, None, path, {}, run, order))
+        assert maximum == 2
+        assert all("marks" not in view for view in seen.values())
+        log = store.events(run["id"])
+        assert [event["agent"] for event in log if event["kind"] == "mark"] == order
+        run = store.load()
+        assert [run[key] for key in ("round", "turns", "attempts")] == [2, 4, 4]
+    finally:
+        store.close()
+
+
+def test_api_only_modes_custom_models_and_observer_transcripts(tmp_path, monkeypatch):
+    async def dormant(*args):
+        await asyncio.Event().wait()
+
+    async def list_stub(http, provider, key):
+        assert provider == "openai" and key == "test-openai-key"
+        return ["gpt-4o-mini", "other-text-model"]
+
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    monkeypatch.setattr("terrarium.server.available_models", list_stub)
+    with TestClient(app_for(tmp_path / "api.sqlite3"), base_url="http://127.0.0.1") as client:
+        catalog = client.post("/api/models", json={"provider": "openai", "api_key": "test-openai-key"})
+        assert catalog.json()["models"] == ["gpt-4o-mini", "other-text-model"]
+        assert client.post("/api/runs", json={"mode": "api"}).status_code == 422
+        state = client.post("/api/runs", json={
+            "mode": "api",
+            "hosted": [
+                {"provider": "openai", "model": "gpt-4o-mini", "api_key": "test-openai-key", "count": 6},
+                {"provider": "anthropic", "model": "claude-haiku-4-5", "api_key": "test-anthropic-key", "count": 6},
+            ],
+        }).json()
+        assert state["parallel"]
+        assert len(state["agents"]) == 12
+        assert {a["model"] for a in state["agents"]} == {"gpt-4o-mini", "claude-haiku-4-5"}
+        assert all(a["connected"] for a in state["agents"])
+        assert "test-openai-key" not in json.dumps(state)
+        run_id = state["id"]
+        assert client.get(f"/api/runs/{run_id}/channels?channel=public").json() == {"messages": []}
+        assert client.get(f"/api/runs/{run_id}/channels?channel=group&ref=absent").status_code == 404
+        assert "test-anthropic-key" not in client.get(f"/api/runs/{run_id}/export").text
+
+
+def test_hosted_compatibility_retry_counts_against_budget(tmp_path, monkeypatch):
+    from terrarium.server import take_round
+    from terrarium.storage import Storage
+
+    formats = []
+
+    async def act(inference, keys, run, agent, view, reasoning):
+        assert keys == {"01": "test-openai-key"}
+        formats.append(run["agents"]["01"].get("wire_mode", "structured"))
+        if formats[-1] == "structured":
+            response = httpx.Response(400, request=httpx.Request("POST", "https://api.openai.com/v1/responses"))
+            response.raise_for_status()
+        return '{"action":"wait"}', {}
+
+    monkeypatch.setattr("terrarium.server.select_action", act)
+    path = tmp_path / "hosted.sqlite3"
+    store = Storage(path)
+    try:
+        run = create_run(41, 1, "api", time.time(), True, True)
+        run["agents"]["01"].update(provider="openai", model="some-model", budget=2)
+        store.create(run, {"kind": "started"})
+        asyncio.run(take_round(store, None, path, {"01": "test-openai-key"}, run, ["01"]))
+        assert formats == ["structured", "plain"]
+        live = store.load()
+        assert live["attempts"] == 2 and live["turns"] == 1
+        assert live["agents"]["01"]["calls"] == 2
+    finally:
+        store.close()
+
+
+def test_all_hosted_agents_dispatch_together_even_with_one_local_slot(tmp_path, monkeypatch):
+    from terrarium.server import take_round
+    from terrarium.storage import Storage
+    from terrarium.world import MAX_AGENTS, remaining_agents
+
+    pending = set()
+
+    async def round_trip(store, path, run):
+        all_pending = asyncio.Event()
+
+        async def act(inference, keys, snapshot, agent, view, reasoning):
+            pending.add(agent)
+            if len(pending) == MAX_AGENTS:
+                all_pending.set()
+            await asyncio.wait_for(all_pending.wait(), timeout=1)
+            return '{"action":"wait"}', {}
+
+        monkeypatch.setattr("terrarium.server.select_action", act)
+        keys = dict.fromkeys(run["agents"], "mock-key")
+        await take_round(store, None, path, keys, run, remaining_agents(run))
+
+    path = tmp_path / "api-parallel.sqlite3"
+    store = Storage(path)
+    try:
+        run = create_run(41, MAX_AGENTS, "api", time.time(), False, True, 1)
+        for person in run["agents"].values():
+            person.update(provider="openai", model="custom-text-model", budget=1)
+        store.create(run, {"kind": "started"})
+        asyncio.run(round_trip(store, path, run))
+        assert len(pending) == MAX_AGENTS
+        assert store.load()["turns"] == MAX_AGENTS
+        assert store.load()["attempts"] == MAX_AGENTS
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("provider", ["gemini", "xai"])
+def test_gemini_and_grok_requests_keep_credentials_and_reasoning_separate(provider):
+    def respond(request):
+        data = json.loads(request.content)
+        assert "tools" not in data
+        assert data["store"] is False
+        if provider == "gemini":
+            assert str(request.url) == "https://generativelanguage.googleapis.com/v1beta/interactions"
+            assert request.headers["x-goog-api-key"] == "test-key"
+            assert data["model"] == "gemini-4-neon"
+            assert data["system_instruction"] == SYSTEM_PROMPT
+            assert data["response_format"]["schema"]["properties"]["action"]["enum"]
+            assert data["generation_config"]["thinking_summaries"] == "auto"
+            return httpx.Response(200, json={
+                "usage": {"total_input_tokens": 78, "total_output_tokens": 22, "total_thought_tokens": 9},
+                "steps": [
+                    {"type": "thought", "signature": "opaque", "summary": [{"type": "text", "text": "A summary."}]},
+                    {"type": "model_output", "content": [{"type": "text", "text": '{"action":"wait"}'}]},
+                ],
+            })
+        assert str(request.url) == "https://api.x.ai/v1/responses"
+        assert request.headers["authorization"] == "Bearer test-key"
+        assert data["model"] == "grok-4.7"
+        assert data["input"][0]["content"] == SYSTEM_PROMPT
+        assert data["text"]["format"]["schema"]["properties"]["action"]["enum"]
+        return httpx.Response(200, json={
+            "usage": {"input_tokens": 78, "output_tokens": 22},
+            "output": [
+                {"type": "reasoning", "encrypted_content": "opaque", "summary": [{"type": "summary_text", "text": "A summary."}]},
+                {"type": "message", "content": [{"type": "output_text", "text": '{"action":"wait"}'}]},
+            ],
+        })
+
+    async def check():
+        chosen = {"gemini": "models/gemini-4-neon", "xai": "grok-4.7"}[provider]
+        view = get_view(create_run(6, 1, "model", 0), "01")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            raw, stats = await hosted_action(http, provider, "test-key", view, True, chosen)
+        assert json.loads(raw) == {"action": "wait"}
+        assert stats["reasoning"] == "A summary."
+        assert stats["input"] == 78
+        assert "opaque" not in json.dumps(stats)
+
+    asyncio.run(check())
+
+
+def test_new_hosted_model_catalogs():
+    from terrarium.inference import available_models
+
+    def respond(request):
+        assert request.method == "GET"
+        if request.url.host == "api.x.ai":
+            assert request.url.path == "/v1/models"
+            assert request.headers["authorization"] == "Bearer example"
+            return httpx.Response(200, json={"data": [{"id": "grok-4.7"}, {"id": "grok-4.3"}]})
+        assert request.url.path == "/v1beta/models"
+        assert request.headers["x-goog-api-key"] == "example"
+        if request.url.params.get("pageToken") == "more":
+            return httpx.Response(200, json={
+                "models": [{"name": "models/gemini-4-neon", "supportedGenerationMethods": ["generateContent"]}],
+            })
+        return httpx.Response(200, json={
+            "models": [
+                {"name": "models/embed-only", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+            ],
+            "nextPageToken": "more",
+        })
+
+    async def check():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            assert await available_models(http, "xai", "example") == ["grok-4.3", "grok-4.7"]
+            assert await available_models(http, "gemini", "example") == ["gemini-3.8-flash", "gemini-4-neon"]
+
+    asyncio.run(check())
+
+
+def test_local_inference_dispatch_uses_each_selected_model():
+    from terrarium.inference import Inference
+    from terrarium.server import select_action
+
+    models = []
+
+    def respond(request):
+        assert request.url.host == "127.0.0.1"
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": [{"name": "small-one"}, {"name": "small-two"}]})
+        data = json.loads(request.content)
+        models.append(data["model"])
+        assert data["messages"][0]["content"] == SYSTEM_PROMPT
+        return httpx.Response(200, json={"message": {"content": '{"action":"wait"}'}})
+
+    async def check():
+        run = create_run(4, 2, "model", 0)
+        for agent, model in zip(run["agents"], ("small-one", "small-two")):
+            run["agents"][agent]["model"] = model
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            inference = Inference(http, "ollama", 11434, "default")
+            assert await inference.available_models() == ["small-one", "small-two"]
+            for agent in run["agents"]:
+                await select_action(inference, {}, run, agent, get_view(run, agent), False)
+        assert models == ["small-one", "small-two"]
+
+    asyncio.run(check())
+
+
+def test_mixed_local_lineup_and_four_provider_api_lineup(tmp_path, monkeypatch):
+    async def dormant(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("terrarium.server.simulate", dormant)
+    with TestClient(app_for(tmp_path / "lineups.sqlite3"), base_url="http://127.0.0.1") as client:
+        assert client.post("/api/runs", json={"local": [{"model": "a", "count": 6}, {"model": "b", "count": 5}]}).status_code == 422
+        local = client.post("/api/runs", json={
+            "local": [{"model": "small-one", "count": 2}, {"model": "small-two", "count": 1}],
+        }).json()
+        assert [agent["model"] for agent in local["agents"]] == ["small-one", "small-one", "small-two"]
+        assert client.post(f'/api/runs/{local["id"]}/end').status_code == 200
+        hosted = client.post("/api/runs", json={"mode": "api", "hosted": [
+            {"provider": provider, "model": "custom-" + provider, "api_key": "mock-api-key"}
+            for provider in ("openai", "anthropic", "gemini", "xai")
+        ]}).json()
+        assert len(hosted["agents"]) == 4
+        assert {agent["provider"] for agent in hosted["agents"]} == {"openai", "anthropic", "gemini", "xai"}
+        assert "mock-api-key" not in json.dumps(hosted)

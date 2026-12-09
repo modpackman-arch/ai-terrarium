@@ -5,6 +5,7 @@ import secrets
 import shutil
 import time
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -16,11 +17,13 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 
-from .inference import HOSTED_MODELS, Inference, demo_action, encode, hosted_action, model_view
+from .inference import HOSTED_MODELS, Inference, available_models, demo_action, encode, hosted_action, model_view
+from .social import update_board
 from .storage import MAX_RUN_BYTES, Storage
 from .world import (
-    MAX_ATTEMPTS, MAX_SIGNAL, MAX_TURNS, SYSTEM_PROMPT, acknowledge_signals, action_error,
-    add_agent, advance, apply, choices, create_run, next_agent, observe, observer_state, send_signal,
+    MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS, MAX_SIGNAL, MAX_TURNS, SYSTEM_PROMPT,
+    acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, observe,
+    observer_state, remaining_agents, send_signal,
 )
 
 STATIC = Path(__file__).with_name("static")
@@ -33,11 +36,43 @@ REASONS = {
 }
 
 
+class ModelAccess(BaseModel):
+    provider: Literal["openai", "anthropic", "gemini", "xai"]
+    api_key: SecretStr
+
+    def key(self):
+        key = self.api_key.get_secret_value().strip()
+        if not 10 <= len(key) <= 512 or not key.isascii() or any(not 33 <= ord(char) <= 126 for char in key):
+            raise HTTPException(422, "Enter a valid API key.")
+        return key
+
+
+class HostedConfig(ModelAccess):
+    model: str | None = Field(None, min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$")
+    budget: int = Field(20, ge=1, le=100)
+
+    def model_id(self):
+        return self.model or HOSTED_MODELS[self.provider]
+
+
+class Starter(HostedConfig):
+    count: int = Field(1, ge=1, le=MAX_AGENTS)
+
+
+class LocalStarter(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    count: int = Field(1, ge=1, le=MAX_LOCAL_AGENTS)
+
+
 class Start(BaseModel):
     seed: int = Field(41, ge=0, le=2147483647)
-    agents: int = Field(10, ge=1, le=10)
-    mode: Literal["demo", "model"] = "model"
+    agents: int = Field(MAX_LOCAL_AGENTS, ge=1, le=MAX_LOCAL_AGENTS)
+    mode: Literal["demo", "model", "api"] = "model"
     reasoning: bool = True
+    parallel: bool = True
+    local_slots: int = Field(2, ge=1, le=MAX_LOCAL_AGENTS)
+    local: list[LocalStarter] = Field(default_factory=list, max_length=MAX_LOCAL_AGENTS)
+    hosted: list[Starter] = Field(default_factory=list, max_length=MAX_AGENTS)
 
 
 class Signal(BaseModel):
@@ -46,11 +81,8 @@ class Signal(BaseModel):
     recipient: str | None = None
 
 
-class Guest(BaseModel):
+class Guest(HostedConfig):
     run_id: int
-    provider: Literal["openai", "anthropic"]
-    api_key: SecretStr
-    budget: int = Field(20, ge=1, le=100)
     reconnect: str | None = None
 
 
@@ -75,12 +107,173 @@ async def select_action(inference, keys, run, agent, view, reasoning):
     person = run["agents"][agent]
     provider = person["provider"]
     if provider:
-        return await hosted_action(inference.http, provider, keys[agent], view, reasoning)
+        return await hosted_action(inference.http, provider, keys[agent], view, reasoning,
+                                   person.get("model"), person.get("wire_mode", "structured"))
     if run["mode"] == "demo":
         await asyncio.sleep(0.20)
         return encode(demo_action(view, person)), {}
-    seed = (run["seed"] + run["turns"]) % 2147483647
-    return await inference.act(view, seed, reasoning)
+    seed = (run["seed"] + ((run["round"] - 1) * MAX_AGENTS) + int(agent)) % 2147483647
+    return await inference.act(view, seed, reasoning, person.get("model"))
+
+
+def still_running(store, snapshot):
+    run = store.load()
+    if run and run["id"] == snapshot["id"] and run["epoch"] == snapshot["epoch"] and run["status"] == "running":
+        return run
+    return None
+
+
+def available(person, agent, keys):
+    return not person["provider"] or (
+        agent in keys and person["calls"] < person["budget"] and person.get("retry_at", 0) <= time.time()
+    )
+
+
+def compatibility_mode(provider, exc):
+    if exc.response.status_code not in (400, 403, 404, 422):
+        return None
+    if provider in ("openai", "xai"):
+        if exc.response.status_code == 404 or "chat/completions" in exc.response.text.lower():
+            return "chat"
+    return "plain"
+
+
+@dataclass
+class Decision:
+    view: dict = field(default_factory=dict)
+    action: object = None
+    metrics: dict = field(default_factory=dict)
+    fault: str | None = None
+    status: int | None = None
+    offline: bool = False
+    key: str | None = field(default=None, repr=False)
+
+
+async def select_turn(store, inference, path, keys, snapshot, agent, local_slots):
+    if snapshot["agents"][agent]["provider"]:
+        return await request_turn(store, inference, path, keys, snapshot, agent)
+    async with local_slots:
+        return await request_turn(store, inference, path, keys, snapshot, agent)
+
+
+async def request_turn(store, inference, path, keys, snapshot, agent):
+    view = model_view(observe(snapshot, agent, choices(snapshot, agent)))
+    agent_model = snapshot["agents"][agent].get("model")
+    reasoning = (snapshot["reasoning"] and snapshot["mode"] != "demo"
+                 and agent_model not in snapshot.get("local_no_thinking", []))
+    for attempt in range(2):
+        run = still_running(store, snapshot)
+        if not run or end_reason(run, path):
+            return None
+        person = run["agents"][agent]
+        provider = person["provider"]
+        if not available(person, agent, keys):
+            return Decision(offline=True)
+        key = keys.get(agent) if provider else None
+        run["attempts"] += 1
+        if provider:
+            person["calls"] += 1
+        store.save(run, event("observation", agent=agent, round=run["round"], attempt=run["attempts"],
+                              system=SYSTEM_PROMPT, view=view, reasoning_requested=reasoning,
+                              model=person.get("model"), mode=person.get("wire_mode", "structured") if provider else None))
+        start = time.monotonic()
+        try:
+            raw, stats = await select_action(inference, {agent: key} if provider else {}, run, agent, view, reasoning)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            recovery = compatibility_mode(provider, exc) if provider and person.get("wire_mode", "structured") == "structured" else None
+            current = still_running(store, snapshot)
+            if not current:
+                return None
+            if not provider and reasoning and status == 400 and "think" in exc.response.text.lower():
+                models = current.setdefault("local_no_thinking", [])
+                if agent_model not in models:
+                    models.append(agent_model)
+                store.save(current, event("reasoning_unavailable", agent=agent, model=agent_model,
+                                          text="This local model rejected thinking mode. Retrying its action."))
+                reasoning = False
+                continue
+            if recovery and current["agents"][agent]["calls"] < person["budget"] and keys.get(agent) == key:
+                current["agents"][agent]["wire_mode"] = recovery
+                store.save(current, event("compatibility", agent=agent, text="Retrying this model with a compatible request format."))
+                reasoning = False
+                continue
+            return Decision(fault=f"Model endpoint returned HTTP {status}.", status=status, key=key)
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError) as exc:
+            return Decision(fault=f"Model request failed ({type(exc).__name__}).", key=key)
+
+        if not (current := still_running(store, snapshot)):
+            return None
+        try:
+            body = raw.strip()
+            if body.startswith("```") and body.endswith("```") and "\n" in body:
+                body = body.split("\n", 1)[1][:-3].strip()
+            action = json.loads(body)
+        except (AttributeError, TypeError, ValueError):
+            action = None
+        if provider and isinstance(action, dict):
+            action = {name: value for name, value in action.items() if value is not None}
+        metrics = {"output_json": raw, "duration_ms": round((time.monotonic() - start) * 1000), **stats}
+        if reasoning and not provider and attempt == 0 and action_error(view["actions"], action):
+            store.save(current, event("reasoning_attempt", agent=agent, text="No valid action in the thinking pass. Retrying for an action.",
+                                      **metrics))
+            reasoning = False
+            continue
+        return Decision(view=view, action=action, metrics=metrics, key=key)
+    return None
+
+
+def commit_turn(run, keys, agent, decision):
+    person = run["agents"][agent]
+    if decision.offline:
+        result = event("skipped", agent=agent, text="Agent has no active model access.")
+    elif decision.fault:
+        if person["provider"] and keys.get(agent) == decision.key:
+            if decision.status == 429:
+                person["retry_at"] = time.time() + 30
+            else:
+                keys.pop(agent, None)
+        result = event("error", agent=agent, text=decision.fault)
+    else:
+        error = action_error(decision.view["actions"], decision.action)
+        if not error:
+            error = action_error(choices(run, agent), decision.action)
+        result = (event("invalid", agent=agent, text=error) if error else
+                  event(**apply(run, agent, decision.action, secrets.token_hex(5))))
+        if change := update_board(run):
+            result["board_change"] = change
+        acknowledge_signals(run, agent, decision.view)
+    advance(run, agent, result["kind"])
+    return {**result, "turn": run["turns"], **decision.metrics}
+
+
+async def take_round(store, inference, path, keys, snapshot, agents):
+    local_slots = asyncio.Semaphore(snapshot.get("local_slots", 1))
+    decisions = await asyncio.gather(*(
+        select_turn(store, inference, path, keys, snapshot, agent, local_slots) for agent in agents
+    ))
+    run = still_running(store, snapshot)
+    if not run or time.time() >= run["deadline"]:
+        return
+    results = []
+    local_results = []
+    for agent, decision in zip(agents, decisions):
+        if decision is None:
+            break
+        results.append(commit_turn(run, keys, agent, decision))
+        if not run["agents"][agent]["provider"]:
+            local_results.append(decision)
+    if not results:
+        return
+    if local_results:
+        failed = all(result.fault for result in local_results)
+        run["errors"] = run["errors"] + 1 if failed else 0
+        if run["errors"] >= 2:
+            run.update(status="paused", reason="Local inference failed twice. Check the model server, then resume.")
+            results.append(event("paused", text=run["reason"]))
+    store.save_many(run, results)
+    if run["errors"] and run["status"] == "running":
+        await asyncio.sleep(1)
 
 
 async def simulate(store, inference, path, keys):
@@ -89,87 +282,21 @@ async def simulate(store, inference, path, keys):
         if not run or run["status"] != "running":
             await asyncio.sleep(0.15)
             continue
-
-        limit = end_reason(run, path)
-        if limit:
+        if limit := end_reason(run, path):
             keys.clear()
             run.update(status="finished", reason=REASONS[limit])
             store.save(run, event("finished", text=run["reason"]))
             continue
-
-        agent = next_agent(run)
-        person = run["agents"][agent]
-        provider = person["provider"]
-        if provider and (agent not in keys or person["calls"] >= person["budget"]):
-            advance(run, agent, "offline")
-            store.save(run, event("skipped", agent=agent, text="Guest key missing or call cap reached."))
-            await asyncio.sleep(0)
+        agents = remaining_agents(run)
+        if not any(available(run["agents"][agent], agent, keys) for agent in run["agents"]):
+            if any(agent in keys and person["calls"] < person["budget"] for agent, person in run["agents"].items()):
+                await asyncio.sleep(0.5)
+                continue
+            run.update(status="paused", reason="No agents have active model access. Reconnect or add an agent to continue.")
+            store.save(run, event("paused", text=run["reason"]))
             continue
-
-        await take_turn(store, inference, path, keys, run, agent, provider)
-
-
-async def take_turn(store, inference, path, keys, run, agent, provider):
-    view = model_view(observe(run, agent, choices(run, agent)))
-    capture = run["reasoning"] and run["mode"] == "model"
-    stages = (True, False) if capture and not provider else (capture,)
-    for i, reasoning in enumerate(stages):
-        if end_reason(run, path):
-            return
-        run["attempts"] += 1
-        if provider:
-            run["agents"][agent]["calls"] += 1
-        store.save(run, event("observation", agent=agent, round=run["round"], attempt=run["attempts"],
-                              system=SYSTEM_PROMPT, view=view, reasoning_requested=reasoning))
-        start = time.monotonic()
-        try:
-            raw, stats = await select_action(inference, keys, run, agent, view, reasoning)
-            fault = None
-        except httpx.HTTPStatusError as exc:
-            fault = f"Model endpoint returned HTTP {exc.response.status_code}."
-        except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError) as exc:
-            fault = f"Model request failed ({type(exc).__name__})."
-        current = store.load()
-        if current["id"] != run["id"] or current["epoch"] != run["epoch"] or current["status"] != "running":
-            return
-        run = current
-        if time.time() >= run["deadline"]:
-            return
-
-        if fault:
-            if provider:
-                keys.pop(agent, None)
-                advance(run, agent, "offline")
-                store.save(run, event("error", agent=agent, text=fault + " Reconnect this guest to resume its turns."))
-            else:
-                run["errors"] += 1
-                if run["errors"] >= 2:
-                    run.update(status="paused", reason=fault + " Check the model server, then resume.")
-                    store.save(run, event("paused", text=run["reason"]))
-                else:
-                    store.save(run, event("error", text=fault))
-                    await asyncio.sleep(1)
-            return
-
-        run["errors"] = 0
-        try:
-            action = json.loads(raw)
-        except (TypeError, ValueError):
-            action = None
-        if provider and isinstance(action, dict):
-            action = {name: value for name, value in action.items() if value is not None}
-        error = action_error(view["actions"], action)
-        metrics = {"output_json": raw, "duration_ms": round((time.monotonic() - start) * 1000), **stats}
-        if error and i + 1 < len(stages):
-            store.save(run, event("reasoning_attempt", agent=agent, text="No valid action in the thinking pass. Retrying for an action.",
-                                  **metrics))
-            continue
-        result = (event("invalid", agent=agent, text=error) if error else
-                  event(**apply(run, agent, action, secrets.token_hex(5))))
-        acknowledge_signals(run, agent, view)
-        advance(run, agent, result["kind"])
-        store.save(run, {**result, "turn": run["turns"], **metrics})
-        return
+        limit = MAX_TURNS - run["turns"] if run.get("parallel") else 1
+        await take_round(store, inference, path, keys, run, agents[:limit])
 
 
 def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
@@ -180,7 +307,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
     async def lifespan(app):
         app.state.store = Storage(path)
         async with httpx.AsyncClient(timeout=httpx.Timeout(55, connect=3), trust_env=False) as http:
-            task = asyncio.create_task(simulate(app.state.store, Inference(http, engine, port, model), path, keys))
+            app.state.inference = Inference(http, engine, port, model)
+            task = asyncio.create_task(simulate(app.state.store, app.state.inference, path, keys))
             try:
                 yield
             finally:
@@ -246,14 +374,44 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
 
     @app.post("/api/runs")
     async def start(data: Start):
-        previous = storage().load()
-        if previous and previous["status"] in ("running", "paused"):
-            raise HTTPException(409, "End the current run before starting another.")
+        def require_idle():
+            previous = storage().load()
+            if previous and previous["status"] in ("running", "paused"):
+                raise HTTPException(409, "End the current run before starting another.")
+
+        require_idle()
+        local_models = []
+        if data.mode == "model":
+            local_models = ([entry.model.strip() for entry in data.local for _ in range(entry.count)]
+                            if data.local else [model] * data.agents)
+            if len(local_models) > MAX_LOCAL_AGENTS or any(not name or not name.isprintable() for name in local_models):
+                raise HTTPException(422, f"Choose valid model names and up to {MAX_LOCAL_AGENTS} local agents.")
+            if engine == "llama" and len(set(local_models)) > 1:
+                catalog = await local_catalog()
+                if not set(local_models) <= set(catalog):
+                    raise HTTPException(422, "Use model IDs listed by your llama.cpp server in router mode.")
+                require_idle()
+        configs = [(config.provider, config.model_id(), config.budget, config.key())
+                   for config in data.hosted for _ in range(config.count)] if data.mode == "api" else []
+        if data.mode == "api" and not 1 <= len(configs) <= MAX_AGENTS:
+            raise HTTPException(422, f"Start an API-only run with between 1 and {MAX_AGENTS} agents.")
+        count = len(configs) or len(local_models) or data.agents
+        run = create_run(data.seed, count, data.mode, time.time(), data.reasoning, data.parallel, data.local_slots)
+        for person, name in zip(run["agents"].values(), local_models):
+            person["model"] = name
+        new_keys = {}
+        for agent, (provider, model_id, budget, key) in zip(run["agents"], configs):
+            run["agents"][agent].update(provider=provider, model=model_id, budget=budget)
+            new_keys[agent] = key
+        storage().create(run, event("started", text={"demo": "Demo run started.", "model": "Model run started.",
+                                                    "api": "API-only run started."}[data.mode],
+                                    seed=data.seed, agents=count, local_models=local_models,
+                                    reasoning=data.reasoning, parallel=data.parallel, local_slots=data.local_slots,
+                                    hosted=[{"provider": provider, "model": name, "budget": budget}
+                                            for provider, name, budget, _ in configs],
+                                    engine=engine if data.mode == "model" else None))
         keys.clear()
-        run = create_run(data.seed, data.agents, data.mode, time.time(), data.reasoning)
-        storage().create(run, event("started", text="Demo run started." if data.mode == "demo" else "Model run started.",
-                                    seed=data.seed, agents=data.agents, model=model if data.mode == "model" else None,
-                                    reasoning=data.reasoning, engine=engine if data.mode == "model" else None))
+        keys.update(new_keys)
         return public_view(run)
 
     @app.post("/api/runs/{run_id}/{command}")
@@ -291,14 +449,33 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         storage().save(run, event(**details))
         return {"recipients": details["recipients"]}
 
+    async def local_catalog():
+        try:
+            return await app.state.inference.available_models()
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            raise HTTPException(502, "Could not list local models. Check the inference server.") from None
+
+    @app.get("/api/local-models")
+    async def list_local_models():
+        return {"models": await local_catalog()}
+
+    @app.post("/api/models")
+    async def models(data: ModelAccess):
+        key = data.key()
+        try:
+            choices = await available_models(app.state.inference.http, data.provider, key)
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(502, f"The provider returned HTTP {exc.response.status_code}. Check the API key.") from None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            raise HTTPException(502, "Could not list models from the provider.") from None
+        return {"models": choices}
+
     @app.post("/api/guests")
     async def guest(data: Guest):
         run = editable_run(data.run_id)
-        if run["mode"] != "model":
+        if run["mode"] == "demo":
             raise HTTPException(409, "Hosted agents join model runs.")
-        key = data.api_key.get_secret_value().strip()
-        if not 10 <= len(key) <= 512 or not key.isascii() or any(char.isspace() for char in key):
-            raise HTTPException(422, "Enter a valid API key.")
+        key = data.key()
         if data.reconnect:
             agent = data.reconnect
             person = run["agents"].get(agent)
@@ -306,16 +483,33 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
                 raise HTTPException(404, "That hosted agent is unavailable.")
             if person["calls"] >= person["budget"]:
                 raise HTTPException(409, "This agent has reached its call cap.")
+            person.pop("retry_at", None)
+            person.pop("wire_mode", None)
             key_event = event("reconnected", agent=agent, text="Hosted agent connected.")
         else:
-            agent = add_agent(run, data.provider, data.budget)
+            agent = add_agent(run, data.provider, data.budget, data.model_id())
             if not agent:
                 raise HTTPException(409, "There is no unoccupied starting site with enough separation.")
             key_event = event("joined", agent=agent, text="Hosted agent will start next round.",
-                              provider=data.provider, model=HOSTED_MODELS[data.provider], budget=data.budget)
+                              provider=data.provider, model=data.model_id(), budget=data.budget)
         storage().save(run, key_event)
         keys[agent] = key
         return public_view(run)
+
+    @app.get("/api/runs/{run_id}/channels")
+    async def channels(run_id: int, channel: str = "public", ref: str | None = None):
+        run = storage().load(run_id)
+        if not run:
+            raise HTTPException(404, "Run unavailable.")
+        if channel == "public" and ref is None:
+            kind = "post_public"
+        elif channel == "group" and ref in run["groups"]:
+            kind = "group_post"
+        elif channel == "link" and ref in run.get("group_links", {}):
+            kind = "bridge_post"
+        else:
+            raise HTTPException(404, "Channel unavailable.")
+        return {"messages": storage().channel_messages(run_id, kind, ref)}
 
     @app.get("/api/runs/{run_id}/export")
     async def export(run_id: int):

@@ -3,8 +3,11 @@ const canvas = el("map");
 const background = document.createElement("canvas");
 const palette = ["#9ef2d1", "#f1cd91", "#9dcff9", "#e0aef4", "#f9989b", "#d1e993", "#ffa989", "#aeb5fb", "#9de8ee", "#faafd8", "#eddfba", "#78deaf"];
 const fileActions = new Set(["read_file", "write_file", "append_file"]);
+const socialActions = new Set(["share_group", "invite_group", "accept_group", "bridge_post", "post_public"]);
 const communication = new Set(["signal", "answer_signal", "mark", "answer_mark", "direct", "create_group", "group_post", "invite", "join_group", "leave_group"]);
 const actionNames = {
+  share_group: "Shared a group", invite_group: "Invited another group", accept_group: "Linked two groups",
+  bridge_post: "Linked group message", post_public: "Public forum post",
   read_file: "Read a file", write_file: "Saved a file", append_file: "Appended to a file",
   move: "Exploring", mark: "Left a mark", answer_mark: "Replied to a mark", direct: "Private message",
   remember: "Saved a memory", answer_signal: "Signal reply", inspect: "Inspected a tile", wait: "Waiting",
@@ -22,6 +25,12 @@ let agentList = "";
 let rosterKey = "";
 let workspaceKey = "";
 let selectedFile = null;
+let channelKey = "";
+let channelRequest = 0;
+const providerNames = {openai: "OpenAI", anthropic: "Anthropic", gemini: "Google Gemini", xai: "xAI Grok"};
+let providers = {};
+let localModel = "qwen3.5:9b";
+let localCatalog = [];
 const clock = new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
 
 function color(id) {
@@ -190,10 +199,11 @@ function renderRoster() {
   detail.hidden = !agent;
   if (!agent) return;
   const elementsDetail = [
-    node("strong", "Agent " + agent.id + " · " + (agent.provider === "openai" ? "OpenAI" : agent.provider === "anthropic" ? "Anthropic" : state.mode === "demo" ? "Demo" : "Local")),
+    node("strong", "Agent " + agent.id + " · " + (providerNames[agent.provider] || (state.mode === "demo" ? "Demo" : "Local"))),
     node("p", "Position " + agent.x + ", " + agent.y + " · " + agent.contacts.length + " known contacts"),
     node("p", agent.notes.length ? "Latest memory · " + agent.notes.at(-1) : "No saved memory")
   ];
+  if (agent.model) elementsDetail.push(node("p", agent.model));
   if (agent.provider) {
     elementsDetail.push(node("p", agent.calls + " / " + agent.budget + " API calls"));
     if (!agent.connected && agent.calls < agent.budget && ["running", "paused"].includes(state.status)) {
@@ -248,7 +258,8 @@ function describe(item) {
   if (item.workspace_found) return "Agent " + item.agent + " · Found the workspace";
   const title = item.contact ? "First contact with Agent " + item.to : actionNames[item.kind] || item.kind.replaceAll("_", " ");
   const destination = item.to && item.kind === "direct" ? " → " + item.to : "";
-  return (item.agent ? "Agent " + item.agent + " · " : "") + title + destination + (item.file ? " · " + item.file : "");
+  const board = item.board_change ? " · Public forum " + item.board_change : "";
+  return (item.agent ? "Agent " + item.agent + " · " : "") + title + destination + (item.file ? " · " + item.file : "") + board;
 }
 
 function renderFeed() {
@@ -259,7 +270,8 @@ function renderFeed() {
   const items = events.filter(item => {
     if (item.kind === "observation") return false;
     if (mode === "reasoning") return Boolean(item.reasoning);
-    if (mode === "comms") return communication.has(item.kind);
+    if (mode === "comms") return communication.has(item.kind) || socialActions.has(item.kind);
+    if (mode === "social") return socialActions.has(item.kind) || Boolean(item.board_change);
     if (mode === "workspace") return item.workspace_found || fileActions.has(item.kind) || Boolean(item.file);
     if (mode === "agent") return selected && (item.agent === selected || item.to === selected || item.recipients?.includes(selected));
     return true;
@@ -282,6 +294,59 @@ function renderFeed() {
     return record;
   }) : [node("p", mode === "reasoning" ? "Reasoning appears when a model returns it." : "No matching events yet.", "empty")]));
   feed.scrollTop = position;
+}
+
+function channelChoices() {
+  const picker = el("channel-picker");
+  const groups = state.groups || [];
+  const ids = new Map(groups.map(group => [group.ref, group.name]));
+  const choices = [
+    ["public", "Public forum"],
+    ...groups.map(group => ["group/" + group.ref, "Group · " + group.name]),
+    ...(state.group_links || []).map(link => [
+      "link/" + link.ref, "Link · " + link.groups.map(id => ids.get(id) || id).join(" + "),
+    ]),
+  ];
+  const key = JSON.stringify([state.id, choices, state.board?.members.length || 0]);
+  if (key === channelKey) return false;
+  channelKey = key;
+  const before = picker.value;
+  picker.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
+  if (choices.some(([value]) => value === before)) picker.value = before;
+  return true;
+}
+
+async function renderChannel() {
+  const request = ++channelRequest;
+  const [type, ref] = el("channel-picker").value.split("/");
+  const log = el("channel-log");
+  const open = state.board?.open;
+  const admitted = state.board?.members.length || 0;
+  el("channel-meta").textContent = type === "public"
+    ? (open ? admitted + " agents have forum access" : "Opens once all agents discover each other")
+    : type === "group" ? "Private group transcript" : "Shared transcript between linked groups";
+  if (!state.id || (type === "public" && !open)) {
+    log.replaceChildren(node("p", state.id ? "The forum is locked." : "Start a run to see its conversations.", "empty"));
+    return;
+  }
+  const params = new URLSearchParams({channel: type});
+  if (ref) params.set("ref", ref);
+  const previousScroll = log.scrollTop;
+  try {
+    const {messages} = await api("/api/runs/" + state.id + "/channels?" + params);
+    if (request !== channelRequest) return;
+    const entries = messages.slice().reverse().map(message => {
+      const article = node("article", undefined, "feed-item");
+      const head = node("div", undefined, "feed-head");
+      head.append(node("strong", "Agent " + message.agent), node("time", clock.format(message.time * 1000)));
+      article.append(head, node("p", message.text));
+      return article;
+    });
+    log.replaceChildren(...(entries.length ? entries : [node("p", "No messages yet.", "empty")]));
+    log.scrollTop = previousScroll;
+  } catch (error) {
+    if (request === channelRequest) log.replaceChildren(node("p", error.message, "empty"));
+  }
 }
 
 function update(payload) {
@@ -310,7 +375,7 @@ function update(payload) {
   const tags = {ready: "FIELD PREVIEW", running: "LIVE RUN", paused: "PAUSED", finished: "RUN ENDED"};
   el("map-status").textContent = tags[state.status];
   el("map-info").textContent = state.width + " × " + state.height + " cells · Seed " + state.seed;
-  el("run-name").textContent = state.id ? "RUN " + String(state.id).padStart(3, "0") + (state.mode === "demo" ? " / SCRIPTED DEMO" : " / MODEL") : "OBSERVATION LAB";
+  el("run-name").textContent = state.id ? "RUN " + String(state.id).padStart(3, "0") + (({demo: " / SCRIPTED DEMO", api: " / API ONLY", model: " / LOCAL MODEL"}[state.mode] || "")) : "OBSERVATION LAB";
   el("agent-count").textContent = state.agents.length;
   el("round-count").textContent = state.round || "—";
   el("turn-count").textContent = state.turns || "0";
@@ -318,7 +383,13 @@ function update(payload) {
   el("notice").hidden = !state.reason;
   el("notice").textContent = state.reason;
   el("new-run").disabled = open;
-  el("new-guest").disabled = !open || state.mode !== "model" || state.agents.length >= 12;
+  el("new-guest").disabled = !open || state.mode === "demo" || state.agents.length >= 12;
+  const localNames = [...new Set(state.agents.filter(a => !a.provider && a.model).map(a => a.model))];
+  el("engine").textContent = state.mode === "api" ? "Hosted APIs" : state.mode === "demo" ? "Scripted agents"
+    : localNames.length > 1 ? localNames.length + " local models" : localNames[0] || localModel;
+  if (state.parallel) el("engine").textContent += state.mode === "model"
+    ? " · " + state.local_slots + " local slots"
+    : " · Parallel rounds";
   el("play-pause").hidden = !open;
   el("play-pause").textContent = state.status === "paused" ? "Resume" : "Pause";
   el("end").hidden = !open;
@@ -335,6 +406,7 @@ function update(payload) {
   }
   renderRoster();
   renderWorkspace();
+  if (channelChoices() || newEvents.some(item => ["group_post", "bridge_post", "post_public"].includes(item.kind))) renderChannel();
   if (newEvents.some(event => event.kind !== "observation") || !events.length) renderFeed();
   draw();
 }
@@ -369,19 +441,145 @@ async function control(command) {
   }
 }
 
+function bindModels(provider, key, model, list, catalog, status) {
+  function reset(name) {
+    model.value = name || providers[provider.value] || "";
+    catalog.replaceChildren();
+    catalog.hidden = true;
+    status.textContent = "";
+  }
+  provider.onchange = () => reset();
+  catalog.onchange = () => { model.value = catalog.value; };
+  list.onclick = async () => {
+    if (!key.value.trim()) {
+      status.textContent = "Enter an API key first.";
+      return;
+    }
+    const selectedProvider = provider.value;
+    const selectedKey = key.value;
+    list.disabled = true;
+    status.textContent = "Loading models…";
+    try {
+      const data = await api("/api/models", {provider: selectedProvider, api_key: selectedKey});
+      if (provider.value !== selectedProvider || key.value !== selectedKey) return;
+      const placeholder = new Option("Choose a returned model", "", true, true);
+      placeholder.disabled = true;
+      catalog.replaceChildren(placeholder, ...data.models.map(name => new Option(name, name)));
+      catalog.hidden = data.models.length === 0;
+      status.textContent = data.models.length ? "Choose a conversational text model." : "This key returned no models.";
+    } catch (error) { status.textContent = error.message; }
+    finally { list.disabled = false; }
+  };
+  reset();
+  return reset;
+}
+
+const resetGuestModel = bindModels(el("provider"), el("key"), el("guest-model"), el("guest-list"),
+                                 el("guest-catalog"), el("guest-model-status"));
+
+function addStarter() {
+  const container = el("starters");
+  if (container.children.length >= 12) return;
+  const row = el("starter-template").content.firstElementChild.cloneNode(true);
+  const field = name => row.querySelector('[data-field="' + name + '"]');
+  bindModels(field("provider"), field("key"), field("model"), field("list"), field("catalog"), field("status"));
+  field("remove").onclick = () => { row.remove(); setRunMode(); };
+  container.append(row);
+}
+
+function updateLocalCatalog(row) {
+  const picker = row.querySelector('[data-local="catalog"]');
+  const placeholder = new Option("Choose an installed or served model", "", true, true);
+  placeholder.disabled = true;
+  picker.replaceChildren(placeholder, ...localCatalog.map(name => new Option(name, name)));
+  picker.hidden = !localCatalog.length;
+}
+
+function addLocal() {
+  const container = el("local-starters");
+  if (container.children.length >= 10) return;
+  const row = el("local-template").content.firstElementChild.cloneNode(true);
+  const field = name => row.querySelector('[data-local="' + name + '"]');
+  field("model").value = localModel;
+  if (!container.children.length) field("count").value = "10";
+  field("catalog").onchange = () => { field("model").value = field("catalog").value; };
+  field("remove").onclick = () => { row.remove(); setRunMode(); };
+  updateLocalCatalog(row);
+  container.append(row);
+}
+
+function localProfiles() {
+  return [...el("local-starters").children].map(row => ({
+    model: row.querySelector('[data-local="model"]').value.trim(),
+    count: Number(row.querySelector('[data-local="count"]').value),
+  }));
+}
+
+function setRunMode() {
+  const mode = el("mode").value;
+  if (mode === "api" && !el("starters").children.length) addStarter();
+  if (mode === "model" && !el("local-starters").children.length) addLocal();
+  el("local-setup").hidden = mode !== "model";
+  for (const field of el("local-starters").querySelectorAll("input,select")) field.disabled = mode !== "model";
+  el("add-local").disabled = el("local-starters").children.length >= 10;
+  el("api-setup").hidden = mode !== "api";
+  el("initial-field").hidden = mode !== "demo";
+  el("slots-field").hidden = mode !== "model" || el("schedule").value !== "parallel";
+  el("initial").disabled = mode !== "demo";
+  el("slots").disabled = el("slots-field").hidden;
+  for (const field of el("starters").querySelectorAll("input,select")) field.disabled = mode !== "api";
+  el("add-starter").disabled = el("starters").children.length >= 12;
+}
+
+function hostedProfiles() {
+  return [...el("starters").children].map(row => {
+    const value = field => row.querySelector('[data-field="' + field + '"]').value;
+    return {provider: value("provider"), model: value("model").trim(), api_key: value("key"),
+            budget: Number(value("budget")), count: Number(value("count"))};
+  });
+}
+
 function guestDialog(agent = null) {
   reconnect = agent?.id || null;
   el("guest-title").textContent = agent ? "Reconnect Agent " + agent.id : "Add an agent";
   el("guest-submit").textContent = agent ? "Reconnect agent" : "Add agent";
   el("provider").disabled = Boolean(agent);
   if (agent) el("provider").value = agent.provider;
+  resetGuestModel(agent?.model);
+  el("guest-model").disabled = Boolean(agent);
+  el("guest-lookup").hidden = Boolean(agent);
   el("budget-field").hidden = Boolean(agent);
   el("guest-error").textContent = "";
   el("key").value = "";
   el("guest-dialog").showModal();
 }
 
-el("new-run").onclick = () => { el("run-error").textContent = ""; el("run-dialog").showModal(); };
+el("new-run").onclick = () => {
+  el("run-error").textContent = "";
+  setRunMode();
+  el("run-dialog").showModal();
+};
+el("add-starter").onclick = () => { addStarter(); setRunMode(); };
+el("add-local").onclick = () => { addLocal(); setRunMode(); };
+el("list-local").onclick = async () => {
+  const button = el("list-local");
+  const status = el("local-model-status");
+  button.disabled = true;
+  status.textContent = "Loading…";
+  try {
+    const data = await api("/api/local-models");
+    localCatalog = data.models;
+    for (const row of el("local-starters").children) updateLocalCatalog(row);
+    status.textContent = localCatalog.length ? localCatalog.length + " models available" : "No local models were found.";
+  } catch (error) { status.textContent = error.message; }
+  finally { button.disabled = false; }
+};
+el("mode").onchange = setRunMode;
+el("schedule").onchange = setRunMode;
+el("channel-picker").onchange = renderChannel;
+el("run-dialog").addEventListener("close", () => {
+  for (const key of el("starters").querySelectorAll('input[type="password"]')) key.value = "";
+});
 el("new-guest").onclick = () => guestDialog();
 el("guest-dialog").addEventListener("close", () => { el("key").value = ""; });
 for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => el(button.dataset.close).close();
@@ -398,6 +596,9 @@ el("run-form").onsubmit = async event => {
     const next = await api("/api/runs", {
       mode: el("mode").value, seed: Number(el("seed").value),
       agents: Number(el("initial").value), reasoning: el("reason").checked,
+      parallel: el("schedule").value === "parallel", local_slots: Number(el("slots").value),
+      hosted: el("mode").value === "api" ? hostedProfiles() : [],
+      local: el("mode").value === "model" ? localProfiles() : [],
     });
     update({state: next});
     el("run-dialog").close();
@@ -411,7 +612,7 @@ el("guest-form").onsubmit = async event => {
   try {
     const next = await api("/api/guests", {
       run_id: state.id, provider: el("provider").value, api_key: el("key").value,
-      budget: Number(el("budget").value), reconnect,
+      model: el("guest-model").value.trim(), budget: Number(el("budget").value), reconnect,
     });
     update({state: next});
     el("guest-dialog").close();
@@ -443,6 +644,7 @@ canvas.onpointerdown = event => {
 };
 new ResizeObserver(draw).observe(canvas);
 api("/api/state").then(payload => {
-  el("engine").textContent = payload.model;
+  localModel = payload.model;
+  providers = payload.providers;
   update(payload);
 }).catch(() => {}).finally(connect);

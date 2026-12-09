@@ -2,7 +2,7 @@ import math
 import random
 import secrets
 
-from . import workspace
+from . import social, workspace
 
 WIDTH = 64
 HEIGHT = 40
@@ -14,6 +14,8 @@ MAX_NOTES = 24
 MAX_INBOX = 32
 MAX_FIELD = 240
 MAX_SIGNAL = 500
+MAX_LOCAL_AGENTS = 10
+MAX_AGENTS = len(SITES)
 MAX_TURNS = 2400
 MAX_ATTEMPTS = 2500
 SECONDS = 8 * 60 * 60
@@ -36,15 +38,15 @@ def ground(seed, x, y):
     return "ridge"
 
 
-def new_agent(x, y, joined=1, provider=None, budget=0):
+def new_agent(x, y, joined=1, provider=None, budget=0, model=None):
     return {
         "x": x, "y": y, "origin": [x, y], "notes": [], "contacts": [], "sight": [],
         "inbox": [], "signals": [], "turns": 0, "last": "waiting", "joined": joined,
-        "provider": provider, "budget": budget, "calls": 0,
+        "provider": provider, "model": model, "budget": budget, "calls": 0,
     }
 
 
-def add_agent(run, provider, budget):
+def add_agent(run, provider, budget, model=None):
     used = {(agent["x"], agent["y"]) for agent in run["agents"].values()}
     marked = {(mark["x"], mark["y"]) for mark in run["marks"].values()}
     origins = {tuple(agent["origin"]) for agent in run["agents"].values()}
@@ -57,16 +59,16 @@ def add_agent(run, provider, budget):
         return None
     agent = f"{len(run['agents']) + 1:02}"
     x, y = max(sites, key=clearance)
-    run["agents"][agent] = new_agent(x, y, run["round"] + 1, provider, budget)
+    run["agents"][agent] = new_agent(x, y, run["round"] + 1, provider, budget, model)
     return agent
 
 
-def create_run(seed, count, mode, now, reasoning=True):
+def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2):
     sites = SITES.copy()
     random.Random(seed).shuffle(sites)
     agents = {f"{i + 1:02}": new_agent(x, y) for i, (x, y) in enumerate(sites[:count])}
     return {
-        "seed": seed, "mode": mode, "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
+        "seed": seed, "mode": mode, "parallel": parallel, "local_slots": local_slots, "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
         "files": {}, "signal_count": 0, "round": 1, "cursor": 0, "turns": 0, "attempts": 0,
         "started": now, "deadline": now + SECONDS, "status": "running",
         "reason": "", "epoch": 0, "errors": 0,
@@ -77,10 +79,14 @@ def round_agents(run):
     return [key for key, agent in run["agents"].items() if agent["joined"] <= run["round"]]
 
 
-def next_agent(run):
+def remaining_agents(run):
     order = round_agents(run)
     random.Random((run["seed"] << 20) ^ run["round"]).shuffle(order)
-    return order[run["cursor"]]
+    return order[run["cursor"]:]
+
+
+def next_agent(run):
+    return remaining_agents(run)[0]
 
 
 def advance(run, agent, action):
@@ -136,6 +142,7 @@ def choices(run, agent):
     signals = [signal["ref"] for signal in visible_signals(person)]
     if signals:
         options["answer_signal"] = {"to": signals, "text": MAX_FIELD}
+    options.update(social.actions_for(run, agent, groups, MAX_FIELD))
     options.update(workspace.available_actions(run, person, MAX_FIELD))
     return options
 
@@ -176,6 +183,9 @@ def observe(run, agent, options):
     ):
         if value:
             view[key] = value
+    for key, entries in social.observe(run, agent).items():
+        if entries or key == "public_board" and "post_public" in options:
+            view[key] = entries
     if folder := workspace.view_for(run, person):
         view["folder"] = folder
     return view
@@ -242,6 +252,8 @@ def action_error(options, action):
 def apply(run, agent, action, ref):
     person = run["agents"][agent]
     kind = action["action"]
+    if kind in social.GROUP_ACTIONS:
+        return social.apply(run, agent, action, ref)
     if kind in workspace.FILE_ACTIONS:
         return workspace.act(run, agent, person, action)
     text = action.get("text", "").strip()
@@ -294,6 +306,7 @@ def apply(run, agent, action, ref):
         if kind == "join_group":
             group["invited"].remove(agent)
             group["members"].append(agent)
+            social.contacts_for_group(run, key)
         elif kind == "leave_group":
             group["members"].remove(agent)
             person["inbox"] = [(item, g) for item, g in person["inbox"] if g != key]
@@ -311,13 +324,15 @@ def apply(run, agent, action, ref):
 def observer_state(run):
     if not run:
         return {"width": WIDTH, "height": HEIGHT, "seed": DEFAULT_SEED, "status": "ready", "agents": [], "marks": [],
-                "round": 0, "turns": 0, "attempts": 0, "groups": [], "signals": 0, "reason": ""}
+                "round": 0, "turns": 0, "attempts": 0, "groups": [], "signals": 0, "reason": "", "board": {"open": False, "members": []}, "group_links": []}
     return {
         **{key: run[key] for key in ("id", "seed", "mode", "round", "turns", "attempts", "status", "reason", "started", "deadline", "reasoning")},
         "width": WIDTH,
         "height": HEIGHT,
+        "parallel": run.get("parallel", False),
+        "local_slots": run.get("local_slots", 1),
         "agents": [
-            {**{key: person[key] for key in ("x", "y", "origin", "last", "turns", "notes", "contacts", "provider", "budget", "calls", "joined")}, "id": agent}
+            {**{key: person[key] for key in ("x", "y", "origin", "last", "turns", "notes", "contacts", "provider", "budget", "calls", "joined")}, "id": agent, "model": person.get("model")}
             for agent, person in run["agents"].items()
         ],
         "marks": [{"x": mark["x"], "y": mark["y"], "ref": ref} for ref, mark in run["marks"].items()],
@@ -325,4 +340,6 @@ def observer_state(run):
                    for ref, group in run["groups"].items()],
         "signals": run["signal_count"],
         "workspace": workspace.observer_view(run),
+        "board": social.observer_view(run),
+        "group_links": [{"ref": ref, "groups": link["groups"]} for ref, link in run.get("group_links", {}).items()],
     }

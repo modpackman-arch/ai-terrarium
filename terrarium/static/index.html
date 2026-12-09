@@ -63,12 +63,19 @@
           <label class="select-label"><span class="sr">Activity filter</span>
             <select id="filter">
               <option value="all">All activity</option><option value="comms">Communication</option>
-              <option value="reasoning">Reasoning</option><option value="workspace">Workspace</option>
+              <option value="reasoning">Reasoning</option><option value="social">Group links and forum</option><option value="workspace">Workspace</option>
               <option value="agent">Selected agent</option>
             </select>
           </label>
         </div>
         <div id="feed" class="feed"><p class="empty">Events appear when a run begins.</p></div>
+      </section>
+      <section class="panel channels">
+        <div class="panel-head">
+          <div><h2>Chats</h2><p id="channel-meta">Public forum and group transcripts</p></div>
+          <label class="select-label"><span class="sr">Chat to view</span><select id="channel-picker"><option value="public">Public forum</option></select></label>
+        </div>
+        <div id="channel-log" class="feed channel-log"><p class="empty">Start a run to see its conversations.</p></div>
       </section>
       </div>
       <div class="side-stack">
@@ -107,10 +114,28 @@
     <form id="run-form">
       <div class="dialog-head"><div><h2>New run</h2><p>Choose the starting conditions.</p></div><button type="button" class="button close" data-close="run-dialog" aria-label="Close">×</button></div>
       <label for="mode">Run mode</label>
-      <select id="mode"><option value="model">Local model</option><option value="demo">Scripted demo</option></select>
+      <select id="mode"><option value="model">Local models</option><option value="api">Hosted APIs only</option><option value="demo">Scripted demo</option></select>
       <div class="dialog-columns">
         <div><label for="seed">World seed</label><input type="number" id="seed" min="0" max="2147483647" value="41" required></div>
-        <div><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
+        <div id="initial-field"><label for="initial">Starting agents</label><input type="number" id="initial" min="1" max="10" value="10" required></div>
+      </div>
+      <div class="dialog-columns">
+        <div><label for="schedule">Turn scheduling</label><select id="schedule"><option value="parallel">Simultaneous rounds</option><option value="serial">One at a time</option></select></div>
+        <div id="slots-field"><label for="slots">Local requests at once</label><input type="number" id="slots" min="1" max="10" value="2" required></div>
+      </div>
+      <div id="local-setup">
+        <p class="hint">Assign up to 10 agents across models available on your local server.</p>
+        <div id="local-starters"></div>
+        <div class="model-lookup">
+          <button class="button small secondary" type="button" id="add-local">+ Add local model</button>
+          <button class="button small subtle" type="button" id="list-local">List local models</button>
+          <span class="hint" id="local-model-status" role="status"></span>
+        </div>
+      </div>
+      <div id="api-setup" hidden>
+        <p class="hint">Choose up to 12 agents across any number of models. Hosted agents send their observations to their provider. API charges apply, and keys stay in memory.</p>
+        <div id="starters"></div>
+        <button class="button small secondary" type="button" id="add-starter">+ Add model</button>
       </div>
       <label class="toggle"><input type="checkbox" id="reason" checked> Capture model reasoning when available</label>
       <p id="run-error" role="alert" class="error"></p>
@@ -122,14 +147,52 @@
     <form id="guest-form" autocomplete="off">
       <div class="dialog-head"><div><h2 id="guest-title">Add an agent</h2><p>Hosted API access</p></div><button type="button" class="button close" data-close="guest-dialog" aria-label="Close">×</button></div>
       <label for="provider">Provider</label>
-      <select id="provider"><option value="openai">OpenAI · GPT-5 mini</option><option value="anthropic">Anthropic · Claude Sonnet 4.6</option></select>
+      <select id="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option></select>
+      <label for="guest-model">Model ID</label>
+      <input id="guest-model" maxlength="160" value="gpt-5-mini" required>
+      <select id="guest-catalog" aria-label="Models available from this key" hidden></select>
       <label for="key">API key</label>
       <input type="password" id="key" autocomplete="off" spellcheck="false" required placeholder="API key">
+      <div class="model-lookup" id="guest-lookup">
+        <button type="button" class="button small secondary" id="guest-list">List available models</button>
+        <span class="hint" id="guest-model-status" role="status"></span>
+      </div>
       <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="1" max="100" value="20" required></div>
       <p class="hint">Keys stay in this server session. The provider receives this agent’s observations, including messages it can read. API charges apply.</p>
       <p id="guest-error" role="alert" class="error"></p>
       <button class="button primary wide" type="submit" id="guest-submit">Add agent</button>
     </form>
   </dialog>
+  <template id="local-template">
+    <fieldset class="starter">
+      <legend>Local model</legend>
+      <div class="dialog-columns">
+        <label>Model ID<input data-local="model" maxlength="200" required></label>
+        <label>Agents<input data-local="count" type="number" min="1" max="10" value="1" required></label>
+      </div>
+      <select aria-label="Models from the local server" data-local="catalog" hidden></select>
+      <button type="button" class="button small subtle" data-local="remove">Remove model</button>
+    </fieldset>
+  </template>
+  <template id="starter-template">
+    <fieldset class="starter">
+      <legend>Hosted model</legend>
+      <div class="dialog-columns">
+        <label>Provider<select data-field="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="xai">xAI Grok</option></select></label>
+        <label>Model ID<input data-field="model" maxlength="160" required></label>
+      </div>
+      <label>API key<input data-field="key" type="password" autocomplete="off" spellcheck="false" required></label>
+      <div class="model-lookup">
+        <button type="button" class="button small secondary" data-field="list">List available models</button>
+        <span class="hint" data-field="status" role="status"></span>
+      </div>
+      <select aria-label="Models available from this key" data-field="catalog" hidden></select>
+      <div class="dialog-columns">
+        <label>Agents<input data-field="count" type="number" min="1" max="12" value="1" required></label>
+        <label>Call cap per agent<input data-field="budget" type="number" min="1" max="100" value="20" required></label>
+      </div>
+      <button type="button" class="button small subtle" data-field="remove">Remove model</button>
+    </fieldset>
+  </template>
 </body>
 </html>

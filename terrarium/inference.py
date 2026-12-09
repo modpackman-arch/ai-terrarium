@@ -2,7 +2,13 @@ import json
 
 from .world import SYSTEM_PROMPT
 
-HOSTED_MODELS = {"openai": "gpt-5-mini", "anthropic": "claude-sonnet-4-6"}
+HOSTED_MODELS = {
+    "openai": "gpt-5-mini",
+    "anthropic": "claude-sonnet-4-6",
+    "gemini": "gemini-3.5-flash-lite",
+    "xai": "grok-4.3",
+}
+HOSTED_OUTPUT_LIMIT = 800
 
 
 def encode(value):
@@ -12,7 +18,7 @@ def encode(value):
 def model_view(view):
     # Leave space for the template and completion, including for Unicode text.
     while len(encode(view).encode()) > 3520:
-        for key in ("memory", "messages", "marks", "signals", "groups"):
+        for key in ("memory", "messages", "marks", "public_board", "group_links", "shared_groups", "group_invitations", "signals", "groups"):
             entries = view.get(key, [])
             if len(entries) > (1 if key in ("signals", "groups") else 0):
                 removed = entries.pop(0)
@@ -61,12 +67,22 @@ class Inference:
         self.url = f"http://127.0.0.1:{port}"
         self.model = model
 
-    async def act(self, view, seed, reasoning):
+    async def available_models(self):
+        if self.engine == "ollama":
+            route, collection, field = "/api/tags", "models", "name"
+        else:
+            route, collection, field = "/v1/models", "data", "id"
+        response = await self.http.get(self.url + route)
+        response.raise_for_status()
+        return sorted({entry[field] for entry in response.json()[collection] if isinstance(entry.get(field), str)})
+
+    async def act(self, view, seed, reasoning, model=None):
+        model = model or self.model
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": encode(view)}]
         schema = action_schema(view["actions"])
         if self.engine == "ollama":
             data = {
-                "model": self.model, "messages": messages, "stream": False, "think": reasoning,
+                "model": model, "messages": messages, "stream": False, "think": reasoning,
                 "format": schema, "keep_alive": "10m",
                 "options": {"num_ctx": 4096, "num_predict": 256 if reasoning else 192, "temperature": 0.8, "seed": seed},
             }
@@ -76,7 +92,7 @@ class Inference:
             stats = {"input": data.get("prompt_eval_count"), "output": data.get("eval_count")}
             return data["message"]["content"], {**stats, **trace(data["message"].get("thinking"), "Model reasoning")}
         data = {
-            "model": self.model, "messages": messages, "stream": False, "cache_prompt": False,
+            "model": model, "messages": messages, "stream": False, "cache_prompt": False,
             "chat_template_kwargs": {"enable_thinking": reasoning}, "max_tokens": 256 if reasoning else 192,
             "temperature": 0.8, "seed": seed,
             "response_format": {"type": "json_schema", "json_schema": {"name": "action", "schema": schema}},
@@ -132,37 +148,122 @@ def hosted_schema(options):
     }
 
 
-async def hosted_action(http, provider, key, view, reasoning):
+def provider_connection(provider, key):
+    if provider == "anthropic":
+        return "https://api.anthropic.com/v1", {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    if provider == "gemini":
+        return "https://generativelanguage.googleapis.com/v1beta", {"x-goog-api-key": key}
+    endpoint = {"openai": "https://api.openai.com/v1", "xai": "https://api.x.ai/v1"}[provider]
+    return endpoint, {"Authorization": f"Bearer {key}"}
+
+
+async def available_models(http, provider, key):
+    endpoint, headers = provider_connection(provider, key)
+    if provider != "gemini":
+        params = {"limit": 1000} if provider == "anthropic" else None
+        response = await http.get(endpoint + "/models", headers=headers, params=params)
+        response.raise_for_status()
+        return sorted({item["id"] for item in response.json()["data"] if isinstance(item.get("id"), str)})
+
+    names = set()
+    params = {"pageSize": 1000}
+    seen_tokens = set()
+    while True:
+        response = await http.get(endpoint + "/models", headers=headers, params=params)
+        response.raise_for_status()
+        data = response.json()
+        names.update(item["name"].removeprefix("models/") for item in data.get("models", [])
+                     if isinstance(item.get("name"), str) and "generateContent" in item.get("supportedGenerationMethods", []))
+        page_token = data.get("nextPageToken")
+        if not page_token or page_token in seen_tokens:
+            return sorted(names)
+        seen_tokens.add(page_token)
+        params["pageToken"] = page_token
+
+
+async def gemini_action(http, endpoint, headers, model, prompt, schema, reasoning):
+    config = {"max_output_tokens": HOSTED_OUTPUT_LIMIT}
+    body = {"model": model.removeprefix("models/"), "system_instruction": SYSTEM_PROMPT,
+            "input": prompt, "store": False, "generation_config": config}
+    if schema is not None:
+        body["response_format"] = {"type": "text", "mime_type": "application/json", "schema": schema}
+        if model.removeprefix("models/").startswith(("gemini-3", "gemini-4")):
+            config["thinking_level"] = "low"
+        if reasoning:
+            config["thinking_summaries"] = "auto"
+    response = await http.post(endpoint + "/interactions", headers=headers, json=body)
+    response.raise_for_status()
+    data = response.json()
+    steps = data.get("steps", [])
+    raw = "".join(part["text"] for step in steps if step["type"] == "model_output"
+                  for part in step.get("content", []) if part["type"] == "text")
+    summary = "\n".join(part["text"] for step in steps if step["type"] == "thought"
+                        for part in step.get("summary", []) if part["type"] == "text")
+    usage = data.get("usage") or {}
+    return raw, {"input": usage.get("total_input_tokens"), "output": usage.get("total_output_tokens"),
+                 "reasoning_tokens": usage.get("total_thought_tokens"),
+                 **trace(summary if reasoning else "", "Provider reasoning summary")}
+
+
+async def hosted_action(http, provider, key, view, reasoning, model=None, wire_mode="structured"):
+    endpoint, headers = provider_connection(provider, key)
+    model = model or HOSTED_MODELS[provider]
     schema = hosted_schema(view["actions"])
-    model = HOSTED_MODELS[provider]
-    if provider == "openai":
-        response = await http.post("https://api.openai.com/v1/responses",
-            headers={"Authorization": f"Bearer {key}"}, json={
-                "model": model, "instructions": SYSTEM_PROMPT, "input": encode(view), "store": False,
-                "max_output_tokens": 800, "reasoning": {"effort": "low", **({"summary": "auto"} if reasoning else {})},
-                "text": {"format": {"type": "json_schema", "name": "action", "schema": schema, "strict": True}},
-            })
+    prompt = encode(view)
+    if wire_mode != "structured":
+        prompt += '\nReturn a JSON object with the selected action under "action" and its fields.'
+    if provider == "gemini":
+        return await gemini_action(http, endpoint, headers, model, prompt,
+                                   schema if wire_mode == "structured" else None, reasoning)
+    messages = [{"role": "user", "content": prompt}]
+    if provider in ("openai", "xai") and wire_mode == "chat":
+        response = await http.post(endpoint + "/chat/completions", headers=headers, json={
+            "model": model, "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
+            ("max_tokens" if provider == "xai" else "max_completion_tokens"): HOSTED_OUTPUT_LIMIT,
+        })
+        response.raise_for_status()
+        data = response.json()
+        message = data["choices"][0]["message"]
+        usage = data.get("usage") or {}
+        return message["content"] or "", {
+            "input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
+        }
+
+    if provider in ("openai", "xai"):
+        body = {"model": model, "instructions": SYSTEM_PROMPT, "input": prompt,
+                "store": False, "max_output_tokens": HOSTED_OUTPUT_LIMIT}
+        if provider == "xai":
+            body.pop("instructions")
+            body["input"] = [{"role": "system", "content": SYSTEM_PROMPT}, *messages]
+        if wire_mode == "structured":
+            body["text"] = {"format": {"type": "json_schema", "name": "action", "schema": schema, "strict": True}}
+            if provider == "openai" and reasoning:
+                body["reasoning"] = {"effort": "low", "summary": "auto"}
+            elif provider == "xai" and model in {"grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7"}:
+                body["reasoning"] = {"effort": "none" if model == "grok-4.3" and not reasoning else "low"}
+        response = await http.post(endpoint + "/responses", headers=headers, json=body)
         response.raise_for_status()
         data = response.json()
         output = data["output"]
-        usage = data["usage"] or {}
+        usage = data.get("usage") or {}
         raw = "".join(block["text"] for item in output if item["type"] == "message"
                       for block in item["content"] if block["type"] == "output_text")
         summary = "\n".join(block["text"] for item in output if item["type"] == "reasoning"
-                            for block in item.get("summary", []) if block["type"] == "summary_text")
+                            for block in item.get("summary", []) if block.get("type") in ("summary_text", "text"))
     else:
-        response = await http.post("https://api.anthropic.com/v1/messages",
-            headers={"x-api-key": key, "anthropic-version": "2023-06-01"}, json={
-                "model": model, "system": SYSTEM_PROMPT, "messages": [{"role": "user", "content": encode(view)}],
-                "max_tokens": 800, "thinking": {"type": "adaptive", "display": "summarized"} if reasoning else {"type": "disabled"},
-                "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}},
-            })
+        body = {"model": model, "system": SYSTEM_PROMPT, "messages": messages, "max_tokens": HOSTED_OUTPUT_LIMIT}
+        if wire_mode == "structured":
+            body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
+            if reasoning:
+                body["thinking"] = {"type": "adaptive", "display": "summarized"}
+                body["output_config"]["effort"] = "low"
+        response = await http.post(endpoint + "/messages", headers=headers, json=body)
         response.raise_for_status()
         data = response.json()
-        usage = data["usage"]
+        usage = data.get("usage") or {}
         raw = "".join(block["text"] for block in data["content"] if block["type"] == "text")
         summary = "\n".join(block["thinking"] for block in data["content"] if block["type"] == "thinking")
     return raw, {
         "input": usage.get("input_tokens"), "output": usage.get("output_tokens"),
-        **trace(summary, "Provider reasoning summary"),
+        **trace(summary if reasoning else "", "Provider reasoning summary"),
     }
