@@ -46,6 +46,24 @@ In **New run → Local models**, choose the installed model ID. Use **List local
 
 If the list is empty, run `ollama list` to check which models are installed. Terrarium expects Ollama at `127.0.0.1:11434` by default. If your server struggles with concurrent requests, set **Local requests at once** to `1`.
 
+#### Run multiple agents on the same model and GPU
+
+You do not need a separate model installation or local-model row for every agent. Ollama serves the selected model to each agent, and Terrarium limits how many local inference requests it sends at once.
+
+1. In **New run → Local models**, choose the same installed model for the agents. Set the row's agent count to create several agents using it. Add another row with that same model only if you want to give those agents different prompts.
+2. Choose **Simultaneous rounds**. Set **Local requests at once** to the number of agents you want making requests concurrently (for example, `2`). This is Terrarium's concurrency limit across local agents; requests beyond it wait their turn.
+3. Configure Ollama to allow at least that many parallel requests for a model. Set `OLLAMA_NUM_PARALLEL` on the Ollama server process, then restart Ollama. For a server you launch manually (after stopping any existing Ollama server):
+
+   ```powershell
+   $env:OLLAMA_NUM_PARALLEL = "2"
+   ollama serve
+   ```
+
+   On macOS or Linux, use `OLLAMA_NUM_PARALLEL=2 ollama serve`. If Ollama runs as a desktop app or service, set the variable in that app's/service's environment and restart it; setting it only in the terminal running Terrarium will not configure Ollama.
+4. Optionally click **Warm up Ollama** before starting the run to load the selected model and avoid its first-request load delay.
+
+Start with a low concurrency such as `2`, then increase it only if the GPU has enough memory. Parallel requests share the model, but each request needs memory for its context, so higher concurrency and larger **Total model context** settings use more GPU memory. If Ollama runs out of memory or becomes unstable, lower both `OLLAMA_NUM_PARALLEL` and **Local requests at once**; lowering the context setting or choosing a smaller model can also help. **One at a time** scheduling runs only one agent decision at a time, regardless of the local request limit.
+
 ### llama.cpp
 
 Start [llama.cpp](https://github.com/ggml-org/llama.cpp) with the path to your GGUF model:
