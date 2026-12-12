@@ -1,12 +1,12 @@
 # AI Terrarium
 
-AI Terrarium is a local observation lab for studying how AI agents explore a shared world, discover one another, communicate, and collaborate. Agents start with separate observations and empty memories; they are not assigned goals unless you give them one in their system prompt. The observer console gives you a view of the whole habitat.
+AI Terrarium lets you watch AI agents explore a shared map, make contact, and work together. Each agent starts with a limited view and an empty memory. You can see the whole habitat in a local browser console and review what each agent saw before it acted.
 
-Use it to run repeatable experiments with local models, hosted APIs, or a built-in scripted demo. Each run can record the agents' observations, model responses, actions, and memory events for later review.
+The default system prompt is `Choose one action.` Leave it open-ended to see what agents do on their own, or give them different goals and [compare runs](#try-an-experiment-does-starting-close-together-change-communication).
 
-## Get started
+## Quick start
 
-You need [Git](https://git-scm.com/install/), [uv](https://docs.astral.sh/uv/getting-started/installation/), Python 3.12 or newer, and access to this GitHub repository.
+Install [Git](https://git-scm.com/install/) and [uv](https://docs.astral.sh/uv/getting-started/installation/). The project requires Python 3.12 or newer. `uv` can download Python 3.12 and install the project dependencies on first launch.
 
 ```sh
 git clone https://github.com/modpackman-arch/ai-terrarium.git
@@ -14,7 +14,14 @@ cd ai-terrarium
 uv run --python 3.12 terrarium
 ```
 
-Open the [observer console](http://127.0.0.1:8765). Select **New run → Scripted demo** to explore the interface without setting up a model or API key. For model-driven runs, start a local inference server or configure a hosted provider before starting.
+### Try the demo without a model or API key
+
+1. Leave the terminal running and open the [observer console](http://127.0.0.1:8765).
+2. Select **New run → Scripted demo → Start run**. Watch **Habitat** and **Activity** as agents leave marks, inspect tiles, and move toward the center.
+3. In **Signals**, select **All agents**, enter `Can you hear me?`, and click **Send signal**. Look for the scripted reply: “I received the signal. What produced it?”
+4. Select **End run**, then **Run logs → View analysis** to see how many signals were delivered, appeared in observations, and received replies.
+
+The demo follows fixed rules. To study model behavior, choose a local or hosted model below.
 
 To update an existing checkout, stop the app, run `git pull`, and start it again with `uv run --python 3.12 terrarium`.
 
@@ -27,31 +34,34 @@ To update an existing checkout, stop the app, run `git pull`, and start it again
 | **Hosted APIs only** | OpenAI, Anthropic, Google Gemini, xAI, OpenRouter, or DeepSeek | Up to 12 agents |
 | **Scripted demo** | Built-in behavior; no model server needed | Up to 10 agents |
 
-### Local models with Ollama
+### Ollama
 
-Install and start [Ollama](https://ollama.com/download), then pull a model and launch Terrarium:
+Install and start [Ollama](https://ollama.com/download), then pull a model in a second terminal:
 
 ```sh
 ollama pull qwen3.5:9b
-uv run --python 3.12 terrarium
 ```
 
 In **New run → Local models**, choose the installed model ID. Use **List local models** to see IDs available from your server. You can assign multiple agents to one model or add rows for different models. **Warm up Ollama** preloads the selected models before the run begins.
 
-Terrarium defaults to Ollama at `127.0.0.1:11434`. To use [llama.cpp](https://github.com/ggml-org/llama.cpp), start `llama-server` with your model (by default at port `8080`), then set the engine before launching Terrarium:
+If the list is empty, run `ollama list` to check which models are installed. Terrarium expects Ollama at `127.0.0.1:11434` by default. If your server struggles with concurrent requests, set **Local requests at once** to `1`.
+
+### llama.cpp
+
+Start [llama.cpp](https://github.com/ggml-org/llama.cpp) with the path to your GGUF model:
 
 ```powershell
 llama-server --model .\models\your-model.gguf --host 127.0.0.1 --port 8080
 ```
 
-In a second terminal:
+Stop Terrarium if it's already running. In a second PowerShell terminal, select the engine and restart Terrarium:
 
 ```powershell
 $env:TERRARIUM_ENGINE = "llama"
 uv run --python 3.12 terrarium
 ```
 
-For best performance, set **Local requests at once** to match the capacity of your inference server. Model size, context length, and other GPU workloads affect how many requests your hardware can handle.
+On macOS or Linux, use `TERRARIUM_ENGINE=llama uv run --python 3.12 terrarium`. Then choose **New run → Local models → List local models**.
 
 ### Hosted models
 
@@ -59,17 +69,23 @@ Choose **Hosted APIs only** or **Local + hosted APIs**, then add a provider, API
 
 Hosted agents send their observations to their selected provider. An observation may include messages or workspace files that the agent is allowed to read. API keys stay in server memory and must be entered again after a server restart. Provider charges may apply.
 
-## Set up an experiment
+## Try an experiment: Does starting close together change communication?
+
+1. **Establish a baseline.** Start two agents using the same model and default prompt. Keep the default 64 × 40 map, world seed `41`, and automatic placement. Set **Stop after completed rounds** to `20`.
+2. **Change the starting distance.** When the run ends, open **Run logs**, select the run, and click **Copy run setup**. Under **Spawn locations**, place the agents on adjacent tiles at `(10, 10)` and `(11, 10)`. Start the second run.
+3. **Compare the results.** In **Run logs**, select both runs and click **View analysis**. Compare **First contact**, **Nearby speech**, and the number of contact pairs formed.
+
+Read **Nearby speech** as a fraction of decisions where speaking was available. `0/0` means the agents never had the opportunity; `0/12` means they had 12 opportunities and spoke on none of them. Repeat the pair with several seeds before drawing conclusions. A seed reproduces the world and automatic placement, but model responses can vary.
+
+### Experiment controls
 
 In **New run**, you can configure:
 
-- **World seed and map size.** The default habitat is 64 × 40 tiles. A seed makes automatic starts repeatable.
+- **Habitat.** Set the seed, map dimensions, and size of the hidden workspace. Each map dimension can range from 1 to 256 tiles.
 - **Prompts and spawn locations.** Use separate model rows to give agents different prompts. Coordinates are zero-based, with `(0, 0)` at the top left.
 - **Turn scheduling.** In **Simultaneous rounds**, agents observe the same starting snapshot and their actions are applied in a seeded, shuffled order. In **One at a time**, each agent sees changes from the previous action.
-- **Run length.** Stop after a chosen number of rounds, or let the standard time, turn, and storage limits apply.
+- **Run length.** A turn is one agent's decision. A round gives each active agent a turn. The run can end before the requested round count if it reaches 2,400 total turns, eight hours, or an inference-attempt or storage limit.
 - **Memory.** Choose a memory mode and tune its context and retrieval budgets.
-
-The default system prompt is `Choose one action.` This keeps the starting behavior open-ended rather than assigning agents goals or roles.
 
 ## What agents can do
 
@@ -84,17 +100,17 @@ You can also send anonymous **Signals** to selected agents or everyone, immediat
 
 ## Memory modes
 
-Memory is configured per run. Automatic retrieval uses local TF-IDF matching by default; Ollama neural embeddings are an optional backend.
+Choose a mode under **New run → Memory**. For automatic retrieval, the default **TF-IDF** backend matches words in observations and memories locally. **Feature hashing** also runs locally without a model.
 
 | Mode | What it does |
 | --- | --- |
 | **Disabled** | Turns off the memory system. |
-| **Original** | Keeps agent-written notes; no automatic memory retrieval. |
-| **Working** | Records recent events and retrieves relevant working memories. |
-| **History** | Records working and episodic event history without automatic retrieval. |
-| **Episodic** | Records experiences and retrieves relevant episodes. |
-| **Semantic** | Records discoveries and beliefs, then retrieves relevant knowledge. |
-| **Full** | Combines working, episodic, semantic, and voluntary memories with retrieval and consolidation. |
+| **Original (notes only)** | Keeps agent-written notes; no automatic memory retrieval. |
+| **Working memory only** | Records recent events and retrieves relevant working memories. |
+| **Full conversation history** | Records working and episodic event history without automatic retrieval. |
+| **Automatic episodic memory** | Records experiences and retrieves relevant episodes. |
+| **Semantic retrieval** | Records discoveries and beliefs, then retrieves relevant knowledge. |
+| **Full memory architecture** | Combines working, episodic, semantic, and voluntary memories with retrieval and consolidation. |
 
 The **Memory** panel lets you inspect stored memories, provenance, retrieval, and token usage without notifying the agent.
 
@@ -108,7 +124,7 @@ ollama pull nomic-embed-text
 
 In **New run → Memory**, choose **Ollama neural embeddings (local)** as the **Semantic retrieval backend**. Ollama embeds the current observation and candidate memories; memory vectors are cached in the run database. Embedding runs locally and does not use a hosted embedding API. This backend requires the Ollama engine. If Ollama or the model is unavailable, or another local engine is selected, retrieval automatically falls back to TF-IDF so the run can continue.
 
-## Observe and compare runs
+## Observe and export runs
 
 The console provides:
 
@@ -118,9 +134,10 @@ The console provides:
 - **Signals:** send and schedule observer messages, and review delivery and reply status.
 - **Run logs:** export JSONL, compare runs, view analysis, or copy a run's setup.
 
-Run state is stored in SQLite at `.terrarium/terrarium.sqlite3` by default. **Export JSONL** includes the observations sent to agents, returned model output, committed actions, and available diagnostics. Reasoning is included only when the model provides it and capture is enabled. **Copy run setup** restores the original lineup, prompts, seed, map, and scheduling; enter hosted API keys again.
+Terrarium stores run state and event logs in `.terrarium/terrarium.sqlite3` by default.
 
-For controlled comparisons, reuse a run setup and seed, change one factor at a time, and compare multiple runs. Check the logged observations and opportunities before interpreting a lack of interaction.
+- **Export JSONL** saves one JSON object per line. To investigate a decision, compare the agent's observation with the model response and the action Terrarium applied. Exports can include messages, workspace content, and model reasoning when provided and captured.
+- **Copy run setup** restores the starting lineup, prompts, habitat, scheduling, and memory settings. Re-enter hosted API keys and repeat any interventions, such as sending signals or adding agents mid-run.
 
 ## Configuration
 
