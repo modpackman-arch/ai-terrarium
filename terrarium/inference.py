@@ -4,6 +4,7 @@ import httpx
 
 from .world import DEFAULT_THINKING_TOKENS, SYSTEM_PROMPT
 from .text import PAGE_NUMBER, PAGE_PATTERN
+from .memory import DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RETRIEVAL_TOKEN_BUDGET, estimate_tokens
 
 HOSTED_MODELS = {
     "openai": "gpt-5-mini",
@@ -14,6 +15,13 @@ HOSTED_MODELS = {
     "deepseek": "deepseek-flash",
 }
 HOSTED_OUTPUT_LIMIT = 800
+
+DEFAULT_VIEW_BUDGET = DEFAULT_CONTEXT_WINDOW_TOKENS
+DEFAULT_MEMORY_RESERVE = DEFAULT_RETRIEVAL_TOKEN_BUDGET
+
+
+class ContextBudgetError(ValueError):
+    """The mandatory prompt/schema cannot fit in the configured model context."""
 
 
 def encode(value):
@@ -59,26 +67,105 @@ def shorten_text(view):
     return True
 
 
-def model_view(view, system_prompt=SYSTEM_PROMPT):
-    # Leave space for the template and completion, including for Unicode text.
-    budget = 3520 - max(0, len(system_prompt.encode()) - len(SYSTEM_PROMPT))
-    while len(encode(view).encode()) > budget:
-        for key in ("memory", "messages", "marks", "receipts", "public_board", "group_links",
-                    "shared_groups", "group_invitations", "signals", "groups"):
+def model_view(
+    view,
+    system_prompt=SYSTEM_PROMPT,
+    memory_budget=DEFAULT_MEMORY_RESERVE,
+    view_budget=None,
+    *,
+    total_context_tokens=DEFAULT_CONTEXT_WINDOW_TOKENS,
+    schema_tokens=None,
+    output_tokens=0,
+    reasoning_tokens=0,
+):
+    """Fit an observation into a token-counted model context.
+
+    ``total_context_tokens`` is the model's total context window. Prompt,
+    action-schema, reasoning, and output reservations are subtracted before
+    fitting the observation. ``memory_budget`` and ``view_budget`` are token
+    budgets, not byte counts. The former reserves a portion for recalled
+    memories; the latter is an optional additional cap for the observation.
+    """
+    if schema_tokens is None:
+        schema_tokens = estimate_tokens(encode(action_schema(view.get("actions", {}))))
+    mandatory_tokens = (
+        estimate_tokens(system_prompt)
+        + schema_tokens
+        + max(0, int(output_tokens))
+        + max(0, int(reasoning_tokens))
+    )
+    available = max(0, int(total_context_tokens) - mandatory_tokens)
+    if view_budget is not None:
+        available = min(available, max(0, int(view_budget)))
+    if available < 1:
+        raise ContextBudgetError(
+            "System prompt, action schema, and output reservations exceed the model context."
+        )
+
+    def view_tokens():
+        return estimate_tokens(encode(view))
+
+    def memory_tokens(memories):
+        return estimate_tokens(encode(memories)) if memories else 0
+
+    # Reserve memory context first. Highest relevance is retained; the lowest
+    # relevance item is removed until the memory set fits its token allowance.
+    memories = view.get("recalled_memories")
+    if isinstance(memories, list):
+        memories.sort(key=lambda item: item.get("score", 0.0), reverse=True)
+        while memories and memory_tokens(memories) > max(0, int(memory_budget)):
+            memories.pop()
+        if not memories:
+            view.pop("recalled_memories", None)
+
+    optional_lists = (
+        "memory", "messages", "marks", "receipts", "public_board", "group_links",
+        "shared_groups", "group_invitations", "signals", "groups",
+    )
+    while view_tokens() > available:
+        progressed = False
+        # Drop older entries from low-priority observation lists before
+        # sacrificing the reserved recalled-memory portion.
+        for key in optional_lists:
             entries = view.get(key, [])
             if len(entries) > (1 if key in ("signals", "groups", "messages") else 0):
                 removed = entries.pop(0)
                 if not entries:
-                    del view[key]
+                    view.pop(key, None)
                 if key in ("marks", "signals"):
                     kind = "answer_mark" if key == "marks" else "answer_signal"
-                    remove_reference(view, kind, "to", removed["ref"])
-                elif key == "messages" and removed.get("ref"):
+                    if isinstance(removed, dict) and removed.get("ref"):
+                        remove_reference(view, kind, "to", removed["ref"])
+                elif key == "messages" and isinstance(removed, dict) and removed.get("ref"):
                     remove_reference(view, "reply_message", "reply_to", removed["ref"])
+                progressed = True
                 break
-        else:
-            if not shorten_text(view) and not shorten_workspace(view):
-                break
+        if progressed:
+            continue
+
+        # Shorten remaining observation/workspace prose before removing any
+        # recalled memory. Each helper reports whether it reduced the view.
+        if shorten_text(view) or shorten_workspace(view):
+            continue
+
+        memories = view.get("recalled_memories")
+        if isinstance(memories, list) and memories:
+            # Highest score remains at index 0; discard only the least relevant.
+            memories.sort(key=lambda item: item.get("score", 0.0), reverse=True)
+            memories.pop()
+            if not memories:
+                view.pop("recalled_memories", None)
+            continue
+
+        # Nothing further can be removed without dropping the action schema.
+        # Never return a silently over-budget view.
+        break
+
+    if view_tokens() > available:
+        raise ContextBudgetError(
+            f"Mandatory observation requires {view_tokens()} tokens, but only "
+            f"{available} observation tokens remain."
+        )
     if refs := view["actions"].get("read_text", {}).get("ref"):
         entries = [item for key in ("memory", "marks", "messages", "signals", "public_board")
                    for item in view.get(key, []) if isinstance(item, dict)]
@@ -137,8 +224,22 @@ class Inference:
         )
         response.raise_for_status()
 
+    async def embed(self, texts: list[str], model: str = "nomic-embed-text") -> list[list[float]]:
+        """Create local Ollama embeddings. No hosted or external API is used."""
+        if self.engine != "ollama":
+            raise ValueError("Local neural embeddings require the Ollama engine.")
+        response = await self.http.post(
+            self.url + "/api/embed",
+            json={"model": model, "input": texts},
+        )
+        response.raise_for_status()
+        vectors = response.json().get("embeddings")
+        if not isinstance(vectors, list) or len(vectors) != len(texts):
+            raise ValueError("Ollama returned an invalid embedding response.")
+        return vectors
+
     async def act(self, view, seed, reasoning, model=None, *, system_prompt=SYSTEM_PROMPT,
-                  thinking_tokens=DEFAULT_THINKING_TOKENS):
+                  thinking_tokens=DEFAULT_THINKING_TOKENS, context_tokens=DEFAULT_CONTEXT_WINDOW_TOKENS):
         model = model or self.model
         output_limit = thinking_tokens if reasoning else 192
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": encode(view)}]
@@ -147,7 +248,7 @@ class Inference:
             data = {
                 "model": model, "messages": messages, "stream": False, "think": reasoning,
                 "format": schema, "keep_alive": "10m",
-                "options": {"num_ctx": 4096, "num_predict": output_limit, "temperature": 0.8, "seed": seed},
+                "options": {"num_ctx": context_tokens, "num_predict": output_limit, "temperature": 0.8, "seed": seed},
             }
             response = await self.http.post(self.url + "/api/chat", json=data)
             response.raise_for_status()

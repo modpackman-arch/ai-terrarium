@@ -137,8 +137,7 @@ def test_late_arrival_starts_clean_and_gains_access_through_discovery(tmp_path, 
         initial, = [entry for entry in store.events(run_id) if entry["kind"] == "observation"
                     and entry["agent"] == "03"]
         assert initial["system"] == "Choose one action."
-        assert set(initial["view"]) == {"location", "terrain", "actions", "action_help", "location_reference"}
-        assert initial["view"]["location_reference"] == "relative to your starting tile"
+        assert set(initial["view"]) == {"location", "terrain", "actions", "action_help"}
         assert set(initial["view"]["actions"]) == {"wait", "inspect", "move", "mark", "remember"}
         run = store.load()
         run["agents"]["03"].update(x=run["agents"]["01"]["x"], y=run["agents"]["01"]["y"])
@@ -319,10 +318,10 @@ def test_experiment_stops_at_the_end_of_the_configured_round(tmp_path, monkeypat
     path = tmp_path / "round-limit.sqlite3"
     with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
         start = client.post("/api/runs", json={"agents": 4, "round_limit": 2, "parallel": parallel,
-                                               "coordinate_hint": False, "thinking_tokens": 512}).json()
+                                               "thinking_tokens": 2048}).json()
         run_id = start["id"]
         setup = client.get(f"/api/runs/{run_id}/setup").json()["setup"]
-        assert (setup["round_limit"], setup["coordinate_hint"], setup["thinking_tokens"]) == (2, False, 512)
+        assert (setup["round_limit"], setup["thinking_tokens"]) == (2, 2048)
         assert client.post("/api/signals", json={"run_id": run_id, "at_round": 3, "text": "Too late"}).status_code == 422
         store = Storage(path)
         try:

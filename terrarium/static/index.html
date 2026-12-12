@@ -44,6 +44,7 @@
       <a href="#agents">Agents</a>
       <a href="#signals">Signals</a>
       <a href="#workspace">Workspace</a>
+      <a href="#memory">Memory</a>
     </nav>
     <div class="notice" id="notice" role="status" hidden></div>
     <div class="grid">
@@ -169,6 +170,12 @@
           <div id="work-list" class="compact-list"></div>
         </details>
       </section>
+      <section class="panel memory-panel" id="memory" aria-labelledby="memory-heading" tabindex="-1">
+        <div class="panel-head"><div><h2 id="memory-heading">Memory</h2><p id="memory-meta">Per-agent memory inspector.</p></div></div>
+        <div id="memory-agent-picker" class="compact-list" hidden></div>
+        <div id="memory-config" class="compact-list" hidden></div>
+        <div id="memory-agent-detail" class="memory-agent-detail" hidden></div>
+      </section>
       </div>
     </div>
   </main>
@@ -236,11 +243,55 @@
           <div data-spawn-list></div>
         </details>
         <h3 class="form-heading">Agent observations</h3>
-        <label class="toggle"><input type="checkbox" id="coordinate-hint" checked> Tell agents coordinates are relative to their starting tile</label>
         <label class="toggle"><input type="checkbox" id="reason" checked> Request and record model reasoning when available</label>
         <div id="thinking-field">
           <label for="thinking-tokens">Local output token limit with thinking</label>
-          <input type="number" id="thinking-tokens" min="64" max="1024" value="256" required>
+          <input type="number" id="thinking-tokens" min="64" value="256" required>
+        </div>
+        <h3 class="form-heading">Memory</h3>
+        <div class="dialog-columns">
+          <div>
+            <label for="memory-mode">Memory mode</label>
+            <select id="memory-mode">
+              <option value="full">Full memory architecture</option>
+              <option value="episodic">Automatic episodic memory</option>
+              <option value="semantic">Semantic retrieval</option>
+              <option value="working">Working memory only</option>
+              <option value="history">Full conversation history</option>
+              <option value="original">Original (notes only)</option>
+              <option value="disabled">Disabled</option>
+            </select>
+            <p class="hint">Controls automatic memory creation, retrieval and consolidation.</p>
+          </div>
+          <div>
+            <label for="memory-retrieval">Retrieved memories per turn</label>
+            <select id="memory-retrieval">
+              <option value="6">6</option>
+              <option value="3">3</option>
+              <option value="10">10</option>
+              <option value="0">None</option>
+            </select>
+          </div>
+        </div>
+        <div class="dialog-columns">
+          <div><label for="context-window-tokens">Total model context (tokens)</label>
+            <input id="context-window-tokens" type="number" min="512" max="131072" value="4096" required>
+          </div>
+          <div><label for="working-memory-tokens">Working-memory budget (tokens)</label>
+            <input id="working-memory-tokens" type="number" min="0" max="32768" value="768" required>
+          </div>
+        </div>
+        <div class="dialog-columns">
+          <div><label for="retrieved-memory-tokens">Recalled-memory budget (tokens)</label>
+            <input id="retrieved-memory-tokens" type="number" min="0" max="32768" value="512" required>
+          </div>
+          <div><label for="memory-embedding-backend">Semantic retrieval backend</label>
+            <select id="memory-embedding-backend">
+              <option value="tfidf">TF-IDF (local fallback)</option>
+              <option value="feature_hash">Feature hashing (local)</option>
+              <option value="ollama">Ollama neural embeddings (local)</option>
+            </select>
+          </div>
         </div>
       </div>
       <div class="dialog-footer">
@@ -265,7 +316,7 @@
           <button type="button" class="button small secondary" id="guest-list">List available models</button>
           <span class="hint" id="guest-model-status" role="status"></span>
         </div>
-        <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="1" max="100" value="20" required></div>
+        <div id="budget-field"><label for="budget">Call cap</label><input type="number" id="budget" min="0" value="20" required></div>
         <div id="guest-prompt-field">
           <label for="guest-prompt">System prompt (optional)</label>
           <textarea id="guest-prompt" rows="2" placeholder="Choose one action."></textarea>
@@ -318,7 +369,7 @@
       <select aria-label="Models available from this key" data-field="catalog" hidden></select>
       <div class="dialog-columns">
         <label>Agents<input data-field="count" type="number" min="1" max="12" value="1" required></label>
-        <label>Call cap per agent<input data-field="budget" type="number" min="1" max="100" value="20" required></label>
+        <label>Call cap per agent<input data-field="budget" type="number" min="0" value="20" required></label>
       </div>
       <label>System prompt (optional)<textarea data-field="prompt" rows="2" placeholder="Choose one action."></textarea></label>
       <details class="spawn-settings" data-start-spawns>

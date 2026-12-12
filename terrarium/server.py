@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import secrets
 import shutil
@@ -17,16 +18,20 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, StrictInt
 
-from . import abilities, analysis, messages, run_setup, workspace
+from . import abilities, analysis, messages, memory, run_setup, workspace
 from .habitat import HEIGHT, MAX_SIDE, MIN_HEIGHT, MIN_WIDTH, WIDTH, dimensions
-from .inference import HOSTED_MODELS, Inference, available_models, demo_action, encode, hosted_action, model_view
+from .inference import (
+    HOSTED_MODELS, HOSTED_OUTPUT_LIMIT, ContextBudgetError, Inference, action_schema,
+    available_models, demo_action, encode, hosted_action, hosted_schema, model_view,
+)
 from .social import update_board
 from .storage import MAX_RUN_BYTES, Storage
 from .world import (
     DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS,
-    MAX_THINKING_TOKENS, MAX_TURNS, SYSTEM_PROMPT,
-    acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, observe,
-    nearby_destinations, observer_state, remaining_agents, round_agents, send_signal, tile_encounters,
+    MAX_TURNS, SYSTEM_PROMPT,
+    acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, ground,
+    observe, nearby_destinations, observer_state, remaining_agents, round_agents, send_signal,
+    tile_encounters,
 )
 
 STATIC = Path(__file__).with_name("static")
@@ -63,7 +68,7 @@ class AgentPrompt(BaseModel):
 
 class HostedConfig(ModelAccess, AgentPrompt):
     model: str | None = Field(None, min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$")
-    budget: int = Field(20, ge=1, le=100)
+    budget: int = Field(20, ge=0)
 
     def model_id(self):
         return self.model or HOSTED_MODELS[self.provider]
@@ -93,8 +98,8 @@ class Start(BaseModel):
     hosted: list[Starter] = Field(default_factory=list, max_length=MAX_AGENTS)
     spawns: list[Spawn | None] = Field(default_factory=list, max_length=MAX_AGENTS)
     round_limit: int | None = Field(None, ge=1, le=MAX_TURNS)
-    coordinate_hint: bool = True
-    thinking_tokens: int = Field(DEFAULT_THINKING_TOKENS, ge=64, le=MAX_THINKING_TOKENS)
+    thinking_tokens: int = Field(DEFAULT_THINKING_TOKENS, ge=64)
+    memory_config: dict | None = Field(None, max_length=512)
 
 
 class WarmLocal(BaseModel):
@@ -147,7 +152,8 @@ async def select_action(inference, keys, run, agent, view, reasoning):
         return encode(demo_action(view, person, *dimensions(run))), {}
     seed = (run["seed"] + ((run["round"] - 1) * MAX_AGENTS) + int(agent)) % 2147483647
     return await inference.act(view, seed, reasoning, person.get("model"), system_prompt=system_prompt,
-                               thinking_tokens=run.get("thinking_tokens", DEFAULT_THINKING_TOKENS))
+                               thinking_tokens=run.get("thinking_tokens", DEFAULT_THINKING_TOKENS),
+                               context_tokens=memory.memory_config(run)["context_window_tokens"])
 
 
 def still_running(store, snapshot):
@@ -159,7 +165,7 @@ def still_running(store, snapshot):
 
 def available(person, agent, keys):
     return not person["provider"] or (
-        agent in keys and person["calls"] < person["budget"] and person.get("retry_at", 0) <= time.time()
+        agent in keys and (person["budget"] <= 0 or person["calls"] < person["budget"]) and person.get("retry_at", 0) <= time.time()
     )
 
 
@@ -185,6 +191,471 @@ class Decision:
     key: str | None = field(default=None, repr=False)
 
 
+def _memory_store(store, run_id: int) -> memory.MemoryStore:
+    mstore = memory.MemoryStore(store.db, run_id)
+    mstore.ensure_schema()
+    return mstore
+
+
+def log_memory_event(store, run_id: int, agent: str, kind: str, round_num: int | None = None,
+                     **details) -> None:
+    """Emit a dedicated JSONL lifecycle event for a memory operation.
+
+    Memory lifecycle events are never swallowed: recording failures are
+    surfaced as events so they are visible in the export instead of silently
+    discarded.
+    """
+    try:
+        store.append_event(
+            run_id,
+            event("memory_" + kind, agent=agent, round=round_num, **details),
+        )
+    except Exception:
+        # A memory event must never break the simulation, but the failure
+        # itself is recorded so it can be audited.
+        try:
+            store.append_event(
+                run_id,
+                event("memory_event_failed", agent=agent, kind=kind, round=round_num,
+                      text=f"failed to log memory event {kind}"),
+            )
+        except Exception:
+            pass
+
+
+def _memory_query_text(observation: dict) -> str:
+    parts: list[str] = []
+    if "location" in observation:
+        parts.append(f"location {observation['location'][0]} {observation['location'][1]}")
+    if "terrain" in observation:
+        parts.append(f"terrain {observation['terrain']}")
+    if "nearby_agents" in observation:
+        for na in observation["nearby_agents"]:
+            parts.append(f"nearby agent {na.get('id', '?')} at {na['direction']}")
+    if "messages" in observation:
+        for msg in observation["messages"]:
+            parts.append(f"message from {msg.get('from', '?')}: {msg.get('text', '')}")
+    if "marks" in observation:
+        for mark in observation["marks"]:
+            parts.append(f"mark: {mark.get('text', '')}")
+    if "memory" in observation:
+        for mem in observation["memory"]:
+            parts.append(f"note: {mem.get('text', '')}")
+    if "signals" in observation:
+        for sig in observation["signals"]:
+            parts.append(f"signal: {sig.get('text', '')}")
+    if "folder" in observation:
+        folder = observation["folder"]
+        files = folder.get("files", []) if isinstance(folder, dict) else []
+        for f in files:
+            if isinstance(f, dict):
+                parts.append(f"file {f.get('name', '')}: {f.get('text', '')}")
+            else:
+                parts.append(f"file {f}")
+    return " ".join(parts)
+
+
+def _memory_retrieval_policy(mode: str):
+    if mode == "working":
+        return (memory.WORKING,), False
+    if mode == "episodic":
+        return (memory.EPISODIC, memory.WORKING), False
+    if mode == "semantic":
+        return (memory.SEMANTIC, memory.WORKING), True
+    return ALL_TYPES_MEM, True
+
+
+async def _ollama_memory_embeddings(inference, store, snapshot, agent, observation):
+    """Return neural vectors when available, otherwise report the local fallback."""
+    cfg = memory.memory_config(snapshot)
+    if cfg["embedding_backend"] != "ollama":
+        return None
+
+    def fallback(reason):
+        return {
+            "effective_backend": "tfidf",
+            "fallback_reason": reason,
+            "query": None,
+            "memories": {},
+        }
+
+    if inference is None:
+        return fallback("inference_unavailable")
+    if getattr(inference, "engine", None) != "ollama":
+        return fallback("engine_mismatch")
+    mode = cfg["mode"]
+    if mode in ("disabled", "original", "history"):
+        return fallback("retrieval_mode_disabled")
+    person = snapshot["agents"][agent]
+    if snapshot["mode"] == "demo" and not person.get("provider"):
+        return fallback("demo_agent")
+    types, _ = _memory_retrieval_policy(mode)
+    query = _memory_query_text(observation)
+    mstore = _memory_store(store, snapshot["id"])
+    entries = [
+        entry for entry in mstore.list_memories(agent)
+        if entry.memory_type in types and not entry.archived
+    ]
+    if not entries:
+        return fallback("no_candidates")
+    model = cfg["embedding_model"]
+    vectors = mstore.cached_neural_embeddings(agent, [e.id for e in entries], model)
+    # Discard malformed cached vectors so they cannot silently poison scoring.
+    def valid_vector(vector):
+        return (
+            isinstance(vector, list) and bool(vector)
+            and all(type(value) in (int, float) and math.isfinite(value) for value in vector)
+        )
+
+    vectors = {
+        memory_id: vector for memory_id, vector in vectors.items()
+        if valid_vector(vector)
+    }
+    missing = [e for e in entries if e.id not in vectors]
+    inputs = [query, *(entry.content for entry in missing)]
+    try:
+        generated = await inference.embed(inputs, model)
+        if (
+            not isinstance(generated, list)
+            or len(generated) != len(inputs)
+            or any(not valid_vector(vector) for vector in generated)
+            or len({len(vector) for vector in generated}) != 1
+        ):
+            raise ValueError("Ollama returned invalid memory embedding vectors.")
+        query_vector = generated[0]
+        new_vectors = {
+            entry.id: vector for entry, vector in zip(missing, generated[1:])
+        }
+        vectors.update(new_vectors)
+        if any(len(vector) != len(query_vector) for vector in vectors.values()):
+            raise ValueError("Ollama returned memory vectors with inconsistent dimensions.")
+        mstore.save_neural_embeddings(agent, model, new_vectors)
+        return {
+            "effective_backend": "ollama",
+            "fallback_reason": None,
+            "query": query_vector,
+            "memories": vectors,
+        }
+    except Exception as exc:
+        # Ollama embedding is optional. Record the failure and let retrieval
+        # fall back to the configured local feature-hash/TF-IDF index.
+        log_memory_event(
+            store, snapshot["id"], agent, "embedding_failed",
+            round_num=snapshot["round"], model=model,
+            text=f"{type(exc).__name__}: {exc}; falling back to local lexical retrieval",
+        )
+        return fallback("embedding_failed")
+
+
+def _inject_memories(store, snapshot, agent, observation: dict, neural_embeddings=None):
+    """Retrieve relevant memories and inject them into the observation context.
+
+    Returns the retrieved memories (before model_view truncation) so the caller
+    can log exactly which memories were retained versus discarded. Returns None
+    when automatic retrieval is disabled for this run/mode.
+    """
+    person = snapshot["agents"][agent]
+    # Only model-driven agents use memory; demo agents ignore the view anyway.
+    if snapshot["mode"] == "demo" and not person.get("provider"):
+        return []
+    mem_cfg = memory.memory_config(snapshot)
+    mem_mode = mem_cfg["mode"]
+    if mem_mode in ("disabled", "original", "history"):
+        # "original" = existing notes-only behavior; "history" = full view
+        # within model limits (handled by model_view truncation). No automatic
+        # retrieval for these modes.
+        return []
+    mstore = _memory_store(store, snapshot["id"])
+    query_text = _memory_query_text(observation)
+    types, use_semantic = _memory_retrieval_policy(mem_mode)
+    requested_backend = mem_cfg["embedding_backend"]
+    embedding_status = neural_embeddings or {}
+    if requested_backend == "ollama":
+        effective_backend = embedding_status.get("effective_backend", "tfidf")
+        fallback_reason = embedding_status.get(
+            "fallback_reason", "embedding_unavailable"
+        )
+    else:
+        effective_backend = requested_backend
+        fallback_reason = None
+    try:
+        retrieved = mstore.retrieve(
+            agent,
+            query_text=query_text,
+            round=snapshot["round"],
+            token_budget=mem_cfg["retrieval_token_budget"],
+            max_count=mem_cfg["retrieval_count"],
+            use_semantic=use_semantic,
+            use_recency=True,
+            use_frequency=True,
+            use_importance=True,
+            types=types,
+            diversity_threshold=mem_cfg["retrieval_diversity"],
+            use_embeddings=effective_backend == "feature_hash",
+            query_embedding=(neural_embeddings or {}).get("query"),
+            embedding_vectors=(neural_embeddings or {}).get("memories"),
+            type_token_budgets={memory.WORKING: mem_cfg["working_token_budget"]},
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        # A retrieval failure must never abort a turn. Log it and continue
+        # without recalled memories so the agent can still act.
+        log_memory_event(
+            store, snapshot["id"], agent, "retrieval_failed", round_num=snapshot["round"],
+            text=f"Memory retrieval failed: {type(exc).__name__}: {exc}",
+        )
+        return []
+    diagnostics = getattr(mstore, "last_retrieval_diagnostics", [])
+    if diagnostics or retrieved:
+        log_memory_event(
+            store, snapshot["id"], agent, "retrieval_backend",
+            round_num=snapshot["round"],
+            requested_backend=requested_backend,
+            effective_backend=effective_backend,
+            fallback=effective_backend != requested_backend,
+            fallback_reason=fallback_reason,
+            embedding_model=mem_cfg["embedding_model"] if requested_backend == "ollama" else None,
+        )
+        excluded = []
+        for diagnostic in diagnostics:
+            reason = diagnostic.get("reason")
+            if reason == "selected":
+                continue
+            item = {
+                "memory_id": diagnostic.get("memory_id"),
+                "reason": reason or "not_selected",
+            }
+            if reason in ("max_count", "diversity") and "score" in diagnostic:
+                item["score"] = diagnostic["score"]
+            if reason == "diversity":
+                item["similar_to"] = diagnostic.get("similar_to")
+                item["similarity"] = diagnostic.get("similarity")
+            if reason in ("token_budget", "type_token_budget"):
+                item["token_count"] = diagnostic.get("token_count")
+            excluded.append(item)
+        log_memory_event(
+            store, snapshot["id"], agent, "retrieval_candidates",
+            round_num=snapshot["round"],
+            candidate_count=len(diagnostics),
+            filter_counts=getattr(mstore, "last_retrieval_filter_counts", {}),
+            selected=[entry.id for entry, _, _ in retrieved],
+            excluded=excluded,
+            max_count=mem_cfg["retrieval_count"],
+            token_budget=mem_cfg["retrieval_token_budget"],
+            diversity_threshold=mem_cfg["retrieval_diversity"],
+        )
+    if not retrieved:
+        return []
+    obs_memories = []
+    tokens_used = 0
+    for entry, score, _components in retrieved:
+        obs_memories.append({
+            "id": entry.id,
+            "type": entry.memory_type,
+            "content": entry.content,
+            "round": entry.round,
+            "provenance": entry.provenance,
+            "score": round(score, 3),
+        })
+        tokens_used += entry.token_count
+    observation["recalled_memories"] = obs_memories
+    # Return the retrieved entries so the caller can distinguish what the model
+    # actually saw after context truncation (retained vs discarded).
+    return retrieved
+
+
+ALL_TYPES_MEM = (memory.WORKING, memory.EPISODIC, memory.SEMANTIC, memory.VOLUNTARY)
+
+
+def _action_summary(kind, result, person, terrain=None) -> str:
+    """Build a meaningful, context-rich description of an action.
+
+    Includes the location, the outcome/result and any environmental change so
+    memories are distinguishable instead of hundreds of identical "Did inspect"
+    entries. Experimentally neutral: it only describes what the agent did.
+    """
+    x, y = person["x"], person["y"]
+    parts = [f"at [{x},{y}]"]
+    if terrain:
+        parts.append(f"terrain {terrain}")
+    if kind == "move":
+        parts.append(f"moved {result.get('direction', '')}")
+    elif kind == "inspect":
+        parts.append("inspected the tile")
+        if result.get("workspace_found"):
+            parts.append("and discovered the workspace")
+        elif result.get("marks"):
+            parts.append(f"found {len(result['marks'])} mark(s)")
+    elif kind == "meet":
+        parts.append(f"met agent {result.get('to', '')} on the same tile")
+    elif kind in ("mark", "answer_mark"):
+        parts.append(f"left a mark: {result.get('text', '')[:160]}")
+    elif kind == "remember":
+        parts.append(f"saved a note: {result.get('text', '')[:160]}")
+    elif kind in ("direct", "say_nearby", "group_post", "bridge_post", "post_public"):
+        target = result.get("to") or result.get("group") or result.get("link", "")
+        parts.append(f"sent a message to {target}: {result.get('text', '')[:160]}")
+    elif kind in ("write_file", "append_file", "merge_draft", "make_tool"):
+        parts.append(f"worked on file {result.get('file', '')}")
+    elif kind in ("create_group", "join_group", "leave_group", "invite"):
+        parts.append(f"group action {result.get('group', '')}")
+    elif kind in ("propose_work", "volunteer", "request_review", "review_work",
+                  "offer_handoff", "accept_handoff", "finish_work"):
+        parts.append(f"work task: {result.get('text', '')[:160]}")
+    elif kind == "answer_signal":
+        parts.append(f"replied to signal: {result.get('quoted', '')[:160]}")
+    elif kind == "read_text":
+        parts.append(f"read {result.get('ref', '')}")
+    else:
+        parts.append(kind)
+    return " | ".join(parts)
+
+
+def _record_action_memory(store, run, agent: str, result: dict, person: dict,
+                          round_num: int, turn_num: int) -> None:
+    """Record memories for an agent's own action, honouring the memory mode.
+
+    Each mode independently selects which memory kinds are accumulated:
+      disabled  - nothing
+      original  - voluntary notes only (the remember action)
+      working   - working-memory scratchpad only
+      history   - episodic history + working scratchpad
+      episodic  - automatic episodic memory + working scratchpad
+      semantic  - semantic discoveries + working scratchpad
+      full      - all memory kinds
+
+    Automatic recording honours ``auto_create``. Repetitive automatic memories
+    are deduplicated (first occurrence preserved, latest occurrence advanced,
+    occurrence count incremented). Significant discoveries are also recorded as
+    semantic memories. A bounded working-memory entry is kept for the current
+    turn and the working-entry cap is enforced without touching the historical
+    archive.
+    """
+    mem_cfg = memory.memory_config(run)
+    if not mem_cfg["auto_create"]:
+        return
+    mode = mem_cfg["mode"]
+    if mode == "disabled":
+        return
+
+    mstore = memory.MemoryStore(store.db, run["id"])
+    mstore.ensure_schema()
+    kind = result["kind"]
+    x, y = person["x"], person["y"]
+    terrain = ground(run["seed"], x, y)
+
+    content = _action_summary(kind, result, person, terrain=terrain)
+
+    contact_marker = result.get("contact")
+    contact_value = (
+        contact_marker if isinstance(contact_marker, str)
+        else result.get("to") if contact_marker is True
+        else None
+    )
+    contact_id = (
+        contact_value
+        if isinstance(contact_value, str) and contact_value in run["agents"] and contact_value != agent
+        else None
+    )
+    # `contact` is a Boolean event flag for some actions and `to` carries the
+    # actual agent ID. Store only validated identifiers; group/reference IDs
+    # are not agent metadata.
+    involved = []
+    for candidate in (result.get("to"), contact_id):
+        if (
+            isinstance(candidate, str) and candidate in run["agents"]
+            and candidate != agent and candidate not in involved
+        ):
+            involved.append(candidate)
+
+    provenance = memory.OBSERVATION
+    importance = 0.0
+    if kind in ("meet", "remember", "inspect", "write_file", "make_tool"):
+        importance = 0.5
+    if contact_id:
+        importance = max(importance, 0.8)
+
+    record_voluntary = kind == "remember" and mode in ("original", "full")
+    record_episodic = mode in ("history", "episodic", "full")
+    record_working = mode in ("working", "history", "episodic", "semantic", "full")
+    record_semantic = mode in ("semantic", "full")
+
+    # --- Voluntary (remember) memory: the agent chose to preserve this. ---
+    if record_voluntary:
+        entry = mstore.add(
+            agent_id=agent, memory_type=memory.VOLUNTARY, content=result.get("text", ""),
+            round=round_num, turn=turn_num, provenance=memory.OBSERVATION,
+            importance=0.7, location_x=x, location_y=y, involved_agents=[],
+            event_ref=result.get("ref"),
+        )
+        log_memory_event(store, run["id"], agent, "created", round_num=round_num,
+                         memory_id=entry.id, type=memory.VOLUNTARY, content=entry.content)
+
+    # --- Episodic memory, deduplicated against identical entries. ---
+    if record_episodic:
+        duplicate = mstore.find_recent_duplicate(
+            agent, memory.EPISODIC, content, x, y,
+        )
+        if duplicate is not None:
+            mstore.increment_occurrence(
+                duplicate.id, round=round_num, turn=turn_num,
+                event_ref=result.get("ref"),
+            )
+            log_memory_event(store, run["id"], agent, "deduplicated", round_num=round_num,
+                             memory_id=duplicate.id,
+                             occurrence_count=duplicate.occurrence_count + 1,
+                             content=duplicate.content)
+        else:
+            entry = mstore.add(
+                agent_id=agent, memory_type=memory.EPISODIC, content=content,
+                round=round_num, turn=turn_num, provenance=provenance,
+                importance=importance, location_x=x, location_y=y,
+                involved_agents=involved, event_ref=result.get("ref"),
+            )
+            log_memory_event(store, run["id"], agent, "created", round_num=round_num,
+                             memory_id=entry.id, type=memory.EPISODIC, content=entry.content,
+                             importance=entry.importance)
+
+    # --- Working memory: a bounded entry for the current turn. ---
+    if record_working:
+        working_entry = mstore.add(
+            agent_id=agent, memory_type=memory.WORKING, content=content,
+            round=round_num, turn=turn_num, provenance=provenance,
+            importance=importance, location_x=x, location_y=y,
+            involved_agents=involved, event_ref=result.get("ref"),
+        )
+        log_memory_event(store, run["id"], agent, "created", round_num=round_num,
+                         memory_id=working_entry.id, type=memory.WORKING,
+                         content=working_entry.content)
+        # Enforce the working-memory entry cap without destroying the historical
+        # (episodic/semantic) archive.
+        max_working = mem_cfg["max_working_entries"]
+        if max_working and max_working > 0:
+            working = mstore.list_memories(
+                agent, memory_type=memory.WORKING,
+                order_by="round ASC, turn ASC, id ASC",
+            )
+            while len(working) > max_working:
+                oldest = working.pop(0)
+                if mstore.delete(oldest.id):
+                    log_memory_event(store, run["id"], agent, "deleted", round_num=round_num,
+                                     memory_id=oldest.id, type=memory.WORKING,
+                                     reason="working_entry_cap")
+
+    # --- Semantic memories for significant, generalisable discoveries. ---
+    if record_semantic:
+        created_semantic = memory.record_discovery_semantics(
+            mstore, agent,
+            round=round_num, turn=turn_num,
+            location_x=x, location_y=y,
+            involved_agents=involved or None,
+            workspace_found=bool(result.get("workspace_found")),
+            new_contact=contact_id,
+        )
+        for entry in created_semantic:
+            log_memory_event(store, run["id"], agent, "created", round_num=round_num,
+                             memory_id=entry.id, type=memory.SEMANTIC, content=entry.content)
+
+
 async def select_turn(store, inference, path, keys, snapshot, agent, local_slots):
     if snapshot["agents"][agent]["provider"]:
         return await request_turn(store, inference, path, keys, snapshot, agent)
@@ -207,10 +678,66 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
             action: {"what": observation["action_help"].pop(action), "why": reason}
             for action, reason in gained.items()
         }
-    view = model_view(observation, system_prompt)
+    mem_cfg = memory.memory_config(snapshot)
     agent_model = person.get("model")
     reasoning = (snapshot["reasoning"] and snapshot["mode"] != "demo"
                  and (person["provider"] is not None or agent_model not in snapshot.get("local_no_thinking", [])))
+    neural_embeddings = await _ollama_memory_embeddings(
+        inference, store, snapshot, agent, observation
+    )
+    retrieved = _inject_memories(
+        store, snapshot, agent, observation, neural_embeddings=neural_embeddings
+    ) or []
+    retrieved_before = [m["id"] for m in observation.get("recalled_memories", [])]
+    schema = hosted_schema(options) if person["provider"] else action_schema(options)
+    output_reserve = HOSTED_OUTPUT_LIMIT if person["provider"] else 192
+    reasoning_reserve = (
+        snapshot.get("thinking_tokens", DEFAULT_THINKING_TOKENS)
+        if reasoning and not person["provider"] else 0
+    )
+    try:
+        view = model_view(
+            observation,
+            system_prompt,
+            memory_budget=mem_cfg["retrieval_token_budget"],
+            total_context_tokens=mem_cfg["context_window_tokens"],
+            schema_tokens=memory.estimate_tokens(encode(schema)),
+            output_tokens=output_reserve,
+            reasoning_tokens=reasoning_reserve,
+        )
+    except ContextBudgetError as exc:
+        log_memory_event(
+            store, snapshot["id"], agent, "context_budget_failed",
+            round_num=snapshot["round"], text=str(exc),
+        )
+        return Decision(fault=f"Model context budget is too small ({exc}).")
+    retained_ids = {m["id"] for m in view.get("recalled_memories", [])}
+    discarded_ids = [mid for mid in retrieved_before if mid not in retained_ids]
+    # Log the exact memories supplied to the model, distinguishing what was
+    # retrieved from what survived context truncation. Only log when memories
+    # were actually retrieved, so empty observations stay uncluttered.
+    if retrieved_before:
+        retained_retrievals = [
+            item for item in retrieved if item[0].id in retained_ids
+        ]
+        if retained_retrievals:
+            mstore = _memory_store(store, snapshot["id"])
+            tokens_used = sum(entry.token_count for entry, _, _ in retained_retrievals)
+            try:
+                mstore.record_retrieval(
+                    agent, snapshot["round"], None, retained_retrievals,
+                    mem_cfg["retrieval_token_budget"], tokens_used,
+                )
+            except Exception as exc:
+                log_memory_event(
+                    store, snapshot["id"], agent, "retrieval_record_failed",
+                    round_num=snapshot["round"],
+                    text=f"{type(exc).__name__}: {exc}",
+                )
+        log_memory_event(
+            store, snapshot["id"], agent, "retrieved", round_num=snapshot["round"],
+            retrieved=retrieved_before, retained=sorted(retained_ids), discarded=discarded_ids,
+        )
     for attempt in range(2):
         run = still_running(store, snapshot)
         if not run or end_reason(run, path):
@@ -260,7 +787,7 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
                                           text="This local model rejected thinking mode. Retrying its action."))
                 reasoning = False
                 continue
-            if recovery and current["agents"][agent]["calls"] < person["budget"] and keys.get(agent) == key:
+            if recovery and (person["budget"] <= 0 or current["agents"][agent]["calls"] < person["budget"]) and keys.get(agent) == key:
                 current["agents"][agent]["wire_mode"] = recovery
                 store.save(current, event("compatibility", **identity, text="Retrying this model with a compatible request format."))
                 reasoning = False
@@ -295,7 +822,7 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
     return None
 
 
-def commit_turn(run, keys, agent, decision):
+def commit_turn(store, run, keys, agent, decision):
     person = run["agents"][agent]
     if decision.offline:
         result = event("skipped", agent=agent, text="Agent has no active model access.")
@@ -321,9 +848,22 @@ def commit_turn(run, keys, agent, decision):
             messages.receipt(run, agent, result["text"])
         if change := update_board(run):
             result["board_change"] = change
+    # Capture the round/turn in which this action occurred before advance()
+    # potentially rolls the round over.
+    round_num = run["round"]
+    turn_num = run["turns"] + 1
     advance(run, agent, result["kind"])
     if decision.attempt is not None:
         result["attempt"] = decision.attempt
+    # Record episodic memory for the agent's own action.
+    if not decision.offline and not decision.fault and result["kind"] not in ("invalid", "error", "skipped", "wait"):
+        try:
+            _record_action_memory(store, run, agent, result, person, round_num, turn_num)
+        except Exception as exc:
+            # Memory recording must never block the simulation; log the failure
+            # instead of silently discarding it.
+            log_memory_event(store, run["id"], agent, "recording_failed", round_num=round_num,
+                             kind=result["kind"], text=f"{type(exc).__name__}: {exc}")
     return {**result, "turn": run["turns"]}
 
 
@@ -365,7 +905,7 @@ async def take_round(store, inference, path, keys, snapshot, agents):
     for agent, decision in zip(agents, decisions):
         if decision is None:
             break
-        results.append(commit_turn(run, keys, agent, decision))
+        results.append(commit_turn(store, run, keys, agent, decision))
         if not run["agents"][agent]["provider"]:
             local_results.append(decision)
     if not results:
@@ -383,6 +923,124 @@ async def take_round(store, inference, path, keys, snapshot, agents):
             run.update(status="paused", reason="Local inference failed twice. Check the model server, then resume.")
             results.append(event("paused", text=run["reason"]))
     store.save_many(run, results)
+    # Periodic memory consolidation and retention-limit enforcement.
+    try:
+        mem_cfg = memory.memory_config(run)
+        if mem_cfg["mode"] in ("history", "episodic", "semantic", "full"):
+            mstore = memory.MemoryStore(store.db, run["id"])
+            mstore.ensure_schema()
+            freq = mem_cfg["consolidation_frequency"]
+            due = freq > 0 and run["round"] % freq == 0
+            for agent in run["agents"]:
+                summaries = []
+                if due and mem_cfg["mode"] in ("history", "episodic", "full"):
+                    summaries = mstore.consolidate(agent)
+                if summaries:
+                    log_memory_event(store, run["id"], agent, "consolidated", round_num=run["round"],
+                                     summaries=len(summaries))
+                # Count every active episodic item, including summaries.
+                # Consolidation archives originals rather than deleting them,
+                # so this bounds retrieval without destroying the event archive.
+                if (mem_cfg["mode"] in ("history", "episodic", "full")
+                        and mem_cfg["max_episodic_entries"] > 0):
+                    cap = mem_cfg["max_episodic_entries"]
+                    active = mstore.list_memories(
+                        agent, memory_type=memory.EPISODIC, include_summaries=True,
+                        order_by="round ASC, turn ASC, id ASC",
+                    )
+                    while len(active) > cap:
+                        before = len(active)
+                        summaries = mstore.consolidate(
+                            agent, max_rounds_back=0, max_summaries=5
+                        )
+                        if summaries:
+                            log_memory_event(
+                                store, run["id"], agent, "consolidated",
+                                round_num=run["round"], summaries=len(summaries),
+                                reason="episodic_cap",
+                            )
+                        active = mstore.list_memories(
+                            agent, memory_type=memory.EPISODIC, include_summaries=True,
+                            order_by="round ASC, turn ASC, id ASC",
+                        )
+                        if len(active) >= before:
+                            # If the active pool consists mostly of summaries
+                            # (or a large number of sparse clusters), archive
+                            # the oldest excess summaries. Their source_ref
+                            # retains their original provenance chain.
+                            excess = len(active) - cap
+                            candidates = [item for item in active if item.is_summary]
+                            if not candidates:
+                                candidates = active
+                            for item in candidates[:excess]:
+                                mstore.db.execute(
+                                    "UPDATE agent_memories SET archived=1 WHERE id=?",
+                                    (item.id,),
+                                )
+                                log_memory_event(
+                                    store, run["id"], agent, "archived",
+                                    round_num=run["round"], memory_id=item.id,
+                                    type=memory.EPISODIC, reason="episodic_cap",
+                                )
+                            mstore.db.commit()
+                            active = mstore.list_memories(
+                                agent, memory_type=memory.EPISODIC,
+                                include_summaries=True,
+                                order_by="round ASC, turn ASC, id ASC",
+                            )
+                            if len(active) >= before:
+                                break
+                # Enforce the semantic entry limit similarly.
+                if (mem_cfg["mode"] in ("semantic", "full")
+                        and mem_cfg["max_semantic_entries"] > 0):
+                    cap = mem_cfg["max_semantic_entries"]
+                    semantic = mstore.list_memories(agent, memory_type=memory.SEMANTIC,
+                                                    order_by="round ASC, turn ASC, id ASC")
+                    if len(semantic) > cap:
+                        # Replacing k active records with one summary reduces
+                        # the active count by k-1. Include one beyond the
+                        # excess to ensure the resulting count is <= cap.
+                        oldest = semantic[:min(len(semantic), len(semantic) - cap + 1)]
+                        text = " | ".join(f"Round {e.round}: {e.content}" for e in oldest)
+                        involved = sorted({a for e in oldest for a in e.involved_agents})
+                        source_ids = []
+                        for entry in oldest:
+                            try:
+                                refs = json.loads(entry.source_ref) if entry.source_ref else [entry.id]
+                            except (ValueError, TypeError):
+                                refs = [entry.id]
+                            source_ids.extend(refs)
+                        summary = mstore.add(
+                            agent_id=agent, memory_type=memory.SEMANTIC, content=text[:2000],
+                            round=max((e.round for e in oldest), default=run["round"]),
+                            turn=None, provenance=memory.SUMMARY,
+                            involved_agents=involved, is_summary=True,
+                            source_ref=json.dumps(list(dict.fromkeys(source_ids))),
+                        )
+                        log_memory_event(store, run["id"], agent, "consolidated", round_num=run["round"],
+                                         summaries=1, reason="semantic_cap", memory_id=summary.id)
+                        # Archive the originals instead of destroying them so the
+                        # provenance chain stays intact.
+                        for e in oldest:
+                            mstore.db.execute(
+                                "UPDATE agent_memories SET archived=1 WHERE id=?",
+                                (e.id,),
+                            )
+                            log_memory_event(store, run["id"], agent, "archived", round_num=run["round"],
+                                             memory_id=e.id, type=memory.SEMANTIC,
+                                             reason="semantic_cap")
+                        mstore.db.commit()
+    except Exception as exc:
+        # Consolidation must never block the simulation; log failures instead
+        # of silently discarding them.
+        try:
+            store.append_event(
+                run["id"],
+                event("memory_consolidation_failed", round=run["round"],
+                      text=f"{type(exc).__name__}: {exc}"),
+            )
+        except Exception:
+            pass
     if run["errors"] and run["status"] == "running":
         await asyncio.sleep(1)
 
@@ -400,7 +1058,7 @@ async def simulate(store, inference, path, keys):
             continue
         agents = remaining_agents(run)
         if not any(available(run["agents"][agent], agent, keys) for agent in run["agents"]):
-            if any(agent in keys and person["calls"] < person["budget"] for agent, person in run["agents"].items()):
+            if any(agent in keys and (person["budget"] <= 0 or person["calls"] < person["budget"]) for agent, person in run["agents"].items()):
                 await asyncio.sleep(0.5)
                 continue
             run.update(status="paused", reason="No agents have active model access. Reconnect or add an agent to continue.")
@@ -472,7 +1130,7 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         for agent in state["agents"]:
             agent["entered"] = agent["id"] in arrived
             if agent["provider"]:
-                agent["connected"] = agent["id"] in keys and agent["calls"] < agent["budget"]
+                agent["connected"] = agent["id"] in keys and (agent["budget"] <= 0 or agent["calls"] < agent["budget"])
         return state
 
     @app.get("/")
@@ -526,8 +1184,9 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         try:
             run = create_run(data.seed, count, data.mode, time.time(), data.reasoning, data.parallel, data.local_slots,
                              width=data.width, height=data.height, spawns=data.spawns, round_limit=data.round_limit,
-                             coordinate_hint=data.coordinate_hint, thinking_tokens=data.thinking_tokens,
-                             workspace_width=data.workspace_width, workspace_height=data.workspace_height)
+                             thinking_tokens=data.thinking_tokens,
+                             workspace_width=data.workspace_width, workspace_height=data.workspace_height,
+                             memory_config=memory.memory_config({"memory_config": data.memory_config}))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         for person, (name, prompt) in zip(run["agents"].values(), local_configs):
@@ -673,6 +1332,43 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         return {**analysis.summarize(storage().analysis_events(run_id)),
                 "rounds_completed": run["round"] - 1, "contact_pairs": {"known": known, "possible": possible}}
 
+    @app.get("/api/runs/{run_id}/memory")
+    async def memory_inspector(run_id: int):
+        run = storage().load(run_id)
+        if not run:
+            raise HTTPException(404, "Run unavailable.")
+        mstore = memory.MemoryStore(storage().db, run_id)
+        mstore.ensure_schema()
+        return {
+            "agents": mstore.all_agent_stats(),
+            "config": memory.memory_config(run),
+        }
+
+    @app.get("/api/runs/{run_id}/memory/retrievals")
+    async def memory_retrievals(run_id: int, agent_id: str | None = None):
+        run = storage().load(run_id)
+        if not run:
+            raise HTTPException(404, "Run unavailable.")
+        mstore = memory.MemoryStore(storage().db, run_id)
+        mstore.ensure_schema()
+        return {"retrievals": mstore.retrieval_history(agent_id=agent_id)}
+
+    @app.get("/api/runs/{run_id}/memory/{agent_id}")
+    async def memory_agent(run_id: int, agent_id: str):
+        run = storage().load(run_id)
+        if not run:
+            raise HTTPException(404, "Run unavailable.")
+        if agent_id not in run["agents"]:
+            raise HTTPException(404, "Agent unavailable.")
+        mstore = memory.MemoryStore(storage().db, run_id)
+        mstore.ensure_schema()
+        memories = mstore.list_memories(agent_id)
+        return {
+            "agent_id": agent_id,
+            "memories": [m.to_dict() for m in memories],
+            "stats": mstore.stats(agent_id),
+        }
+
     @app.get("/api/runs/{run_id}/setup")
     async def get_setup(run_id: int):
         run = storage().load(run_id)
@@ -735,7 +1431,7 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
             person = run["agents"].get(agent)
             if not person or person["provider"] != data.provider:
                 raise HTTPException(404, "That hosted agent is unavailable.")
-            if person["calls"] >= person["budget"]:
+            if person["budget"] > 0 and person["calls"] >= person["budget"]:
                 raise HTTPException(409, "This agent has reached its call cap.")
             person.pop("retry_at", None)
             person.pop("wire_mode", None)

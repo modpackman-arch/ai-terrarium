@@ -54,6 +54,9 @@ let analysisRequest = 0;
 let copyingSetup = false;
 let channelKey = "";
 let channelRequest = 0;
+let memoryKey = "";
+let memoryRequest = 0;
+let selectedMemoryAgent = null;
 const providerNames = {openai: "OpenAI", anthropic: "Anthropic", gemini: "Google Gemini", xai: "xAI Grok", openrouter: "OpenRouter", deepseek: "DeepSeek"};
 let providers = {};
 let localModel = "qwen3.5:9b";
@@ -486,6 +489,115 @@ function renderScheduledSignals() {
   }));
 }
 
+async function renderMemory() {
+  if (!state.id) {
+    el("memory").hidden = true;
+    return;
+  }
+  if (el("memory").hidden) return;
+  const id = state.id;
+  const request = ++memoryRequest;
+  try {
+    const data = await api("/api/runs/" + id + "/memory");
+    if (request !== memoryRequest || id !== state.id) return;
+    const {agents: agentStats, config} = data;
+    const agentIds = Object.keys(agentStats);
+    const key = JSON.stringify([id, agentIds, selectedMemoryAgent, config]);
+    if (key === memoryKey && !el("memory-agent-detail").hidden) return;
+    memoryKey = key;
+    // Memory config
+    const configDiv = el("memory-config");
+    const modeLabel = {
+      disabled: "Disabled", original: "Original (notes only)", working: "Working memory",
+      history: "Full conversation history", episodic: "Automatic episodic memory",
+      semantic: "Semantic retrieval", full: "Full memory architecture",
+    };
+    configDiv.hidden = false;
+    configDiv.replaceChildren(
+      node("dt", "Mode"), node("dd", modeLabel[config.mode] || config.mode),
+      node("dt", "Token budget"), node("dd", config.token_budget + " tokens"),
+      node("dt", "Retrieval count"), node("dd", config.retrieval_count + " memories"),
+      node("dt", "Retrieval budget"), node("dd", config.retrieval_token_budget + " tokens"),
+      node("dt", "Consolidation"), node("dd", config.consolidation_frequency + " rounds"),
+    );
+    // Agent picker
+    const picker = el("memory-agent-picker");
+    picker.hidden = !agentIds.length;
+    picker.replaceChildren(...agentIds.map(agentId => {
+      const stats = agentStats[agentId];
+      const entry = node("article");
+      entry.dataset.agent = agentId;
+      if (selectedMemoryAgent === agentId) entry.classList.add("selected");
+      entry.onclick = () => { selectedMemoryAgent = agentId; renderMemory(); };
+      const totalTokens = stats.total_tokens || 0;
+      const totalRet = stats.total_retrievals || 0;
+      entry.append(
+        node("strong", "Agent " + agentId),
+        node("p", "Total memories · " + stats.total_memories + " · Tokens · " + totalTokens + " · Retrievals · " + totalRet),
+        node("small", "By type · " + Object.entries(stats.by_type || {}).map(([t, c]) => t + ": " + c).join(", ")),
+      );
+      return entry;
+    }));
+    if (!agentIds.length) picker.append(node("p", "No memories yet.", "memory-empty"));
+    // Selected agent detail
+    const detail = el("memory-agent-detail");
+    if (!selectedMemoryAgent || !agentStats[selectedMemoryAgent]) {
+      detail.hidden = true;
+      return;
+    }
+    detail.hidden = false;
+    const stats = agentStats[selectedMemoryAgent];
+    const memRequest = ++memoryRequest;
+    try {
+      const agentData = await api("/api/runs/" + id + "/memory/" + selectedMemoryAgent);
+      if (memRequest !== memoryRequest || id !== state.id) return;
+      const {memories, stats: agentStats2} = agentData;
+      const byProvenance = Object.entries(agentStats2.by_provenance || {}).map(([p, c]) => p + ": " + c).join(", ");
+      const earliest = stats.earliest_round;
+      const latest = stats.latest_round;
+      detail.replaceChildren(
+        node("strong", "Agent " + selectedMemoryAgent + " · Memory detail"),
+        node("p", "Total · " + stats.total_memories + " · Tokens · " + stats.total_tokens + " · Retrievals · " + stats.total_retrievals),
+        node("p", "Provenance · " + byProvenance),
+        node("p", "Rounds · " + (earliest !== null ? earliest + " → " + latest : "none")),
+        ...memories.map(mem => {
+          const entry = node("article");
+          const typeLabel = {
+            working: "Working", episodic: "Episodic", semantic: "Semantic", voluntary: "Voluntary",
+          }[mem.memory_type] || mem.memory_type;
+          const provLabel = memoryProvenanceLabel(mem.provenance);
+          const summaryTag = mem.is_summary ? " · summary" : "";
+          entry.append(
+            node("div", typeLabel + summaryTag, "memory-type"),
+            node("p", mem.content, "memory-content"),
+            node("div",
+              "Round " + mem.round + " · " + provLabel + " · " + mem.involved_agents.join(", ") +
+              " · Retrieved " + mem.retrieval_count + "× · " + mem.token_count + " tokens",
+              "memory-provenance",
+            ),
+          );
+          return entry;
+        }),
+      );
+      if (!memories.length) detail.append(node("p", "No stored memories.", "memory-empty"));
+    } catch (error) {
+      if (memRequest === memoryRequest && id === state.id) detail.replaceChildren(node("p", error.message, "error"));
+    }
+  } catch (error) {
+    if (request === memoryRequest && id === state.id) {
+      el("memory-agent-picker").replaceChildren(node("p", error.message, "error"));
+    }
+  }
+}
+
+function memoryProvenanceLabel(prov) {
+  const labels = {
+    observation: "Direct observation", assumption: "Agent assumption",
+    claim: "Claim by another agent", summary: "Consolidated summary",
+  };
+  return labels[prov] || prov;
+}
+
 function mentionTokens() {
   return el("recipient").value.trim().split(/[\s,]+/).filter(Boolean);
 }
@@ -733,6 +845,7 @@ function update(payload) {
   renderWorkspace();
   renderSignalAddressing();
   renderScheduledSignals();
+  renderMemory();
   el("copy-run").disabled = !el("saved-runs").value || open || copyingSetup;
   const newSignal = newEvents.some(item => item.kind === "signal");
   if (state.signals && (newSignal || el("signal-thread").hidden)) loadSignalThreads();
@@ -1034,8 +1147,14 @@ el("copy-run").onclick = async () => {
     el("slots").value = setup.local_slots;
     el("reason").checked = setup.reasoning;
     el("round-limit").value = setup.round_limit ?? "";
-    el("coordinate-hint").checked = setup.coordinate_hint ?? false;
     el("thinking-tokens").value = setup.thinking_tokens ?? 256;
+    el("memory-mode").value = setup.memory_config?.mode ?? "full";
+    el("memory-retrieval").value = setup.memory_config?.retrieval_count ?? 6;
+    el("context-window-tokens").value = setup.memory_config?.context_window_tokens ?? 4096;
+    el("working-memory-tokens").value =
+      setup.memory_config?.working_token_budget ?? setup.memory_config?.token_budget ?? 768;
+    el("retrieved-memory-tokens").value = setup.memory_config?.retrieval_token_budget ?? 512;
+    el("memory-embedding-backend").value = setup.memory_config?.embedding_backend ?? "tfidf";
     el("local-starters").replaceChildren();
     el("starters").replaceChildren();
     el("demo-spawns").querySelector("[data-spawn-list]").replaceChildren();
@@ -1209,11 +1328,19 @@ el("run-form").onsubmit = async event => {
       workspace_height: el("workspace-height").valueAsNumber || null,
       agents: Number(el("initial").value), reasoning: el("reason").checked,
       round_limit: el("round-limit").value ? el("round-limit").valueAsNumber : null,
-      coordinate_hint: el("coordinate-hint").checked, thinking_tokens: el("thinking-tokens").valueAsNumber || 256,
+      thinking_tokens: el("thinking-tokens").valueAsNumber || 256,
       parallel: el("schedule").value === "parallel", local_slots: Number(el("slots").value),
       hosted: el("api-setup").hidden ? [] : hostedProfiles(),
       local: el("local-setup").hidden ? [] : localProfiles(),
       spawns: startingSpawnRows().map(readSpawn),
+      memory_config: {
+        mode: el("memory-mode").value,
+        retrieval_count: Number(el("memory-retrieval").value) || 0,
+        context_window_tokens: el("context-window-tokens").valueAsNumber || 4096,
+        working_token_budget: el("working-memory-tokens").valueAsNumber || 0,
+        retrieval_token_budget: el("retrieved-memory-tokens").valueAsNumber || 0,
+        embedding_backend: el("memory-embedding-backend").value,
+      },
     });
     update({state: next});
     el("run-dialog").close();

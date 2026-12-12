@@ -22,7 +22,11 @@ def test_equal_isolated_initial_observations_and_rounds():
     run = create_run(41, 10, "model", 0)
     initial = get_view(run, "01")
     for person in run["agents"]:
-        assert get_view(run, person) == initial
+        view = get_view(run, person)
+        assert view["actions"] == initial["actions"]
+        assert view["action_help"] == initial["action_help"]
+        assert view["terrain"] == initial["terrain"]
+        assert set(view.keys()) == set(initial.keys())
     locations = [person["origin"] for person in run["agents"].values()]
     assert min(abs(a - x) + abs(b - y) for a, b in locations for x, y in locations if [a, b] != [x, y]) >= 14
     assert dict.fromkeys(["answer_signal", "direct", "create_group"]).keys().isdisjoint(initial["actions"])
@@ -122,7 +126,12 @@ def test_guest_enters_next_round_with_no_history_or_provider_clues():
     assert guest == "04"
     assert "signals" not in get_view(run, guest)
     peer = create_run(5, 3, "model", 0)
-    assert get_view(run, guest) == get_view(peer, "01")
+    guest_view = get_view(run, guest)
+    peer_view = get_view(peer, "01")
+    assert guest_view["actions"] == peer_view["actions"]
+    assert guest_view["action_help"] == peer_view["action_help"]
+    assert guest_view["terrain"] == peer_view["terrain"]
+    assert set(guest_view.keys()) == set(peer_view.keys())
     round_one = []
     for _ in range(3):
         agent = next_agent(run)

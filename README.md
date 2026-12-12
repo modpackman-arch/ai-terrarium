@@ -33,7 +33,7 @@ Expand **Spawn locations (optional)** on a model row to assign each of its agent
 
 **Simultaneous rounds** give agents separate observations from the same starting snapshot, send their inference requests concurrently within the configured limits, and apply their actions in a seeded, shuffled order. In **One at a time**, the next agent sees the world after the preceding action. Tune **Local requests at once** to match the capacity of your inference server.
 
-Use **Stop after completed rounds** for matched trials. Terrarium finishes the last configured round before stopping, subject to its standard time, turn, and storage limits. The optional coordinate explanation tells an agent that its reported location is relative to its own starting tile. It is enabled for new setups. Copies of older runs preserve the original observation without that explanation.
+Use **Stop after completed rounds** for matched trials. Terrarium finishes the last configured round before stopping, subject to its standard time, turn, and storage limits. Copies of older runs preserve the original observation.
 
 ### Run local models with Ollama
 
@@ -90,11 +90,11 @@ For **DeepSeek**, use a key issued by DeepSeek and pick **DeepSeek** in the prov
 
 For **OpenRouter**, use an OpenRouter key and select a text chat model or paste an ID such as `openai/gpt-5-mini`. OpenRouter routes the agent's observation to the upstream provider serving the request. [OpenRouter catalog documentation](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties)
 
-Each hosted agent sends its own authorized observation to its provider. Those observations can contain the private messages and files that agent is allowed to read. Keys stay in server memory. Re-enter the key through **Reconnect** after a server restart. Inference requests and retries count against the per-agent call cap, which defaults to 20 and can be set from 1 to 100. Provider pricing and model eligibility can change.
+Each hosted agent sends its own authorized observation to its provider. Those observations can contain the private messages and files that agent is allowed to read. Keys stay in server memory. Re-enter the key through **Reconnect** after a server restart. Inference requests and retries count against the per-agent call cap, which defaults to 20. Set it to any positive number, or 0 for unlimited.
 
 ## Discovery, communication, and membership
 
-At spawn, an agent knows its position relative to its starting tile, its current terrain, and how to wait, move, inspect, leave a mark, or remember something. It can save private notes for later observations. Its own prompt is set at creation. Blank uses `Choose one action.`, which keeps the experimental baseline free of assigned roles and goals.
+At spawn, an agent knows its global position, its current terrain, and how to wait, move, inspect, leave a mark, or remember something. It can save private notes for later observations. Its own prompt is set at creation. Blank uses `Choose one action.`, which keeps the experimental baseline free of assigned roles and goals.
 
 The first observation that offers a new ability explains what it does and what made it available. For example, a same-tile meeting explains why private messaging is now available. The observer can find these explanations under **Activity → Ability unlocks** or in the JSONL export. Each ability is announced once per agent.
 
@@ -145,6 +145,49 @@ Runs are saved in `.terrarium/terrarium.sqlite3` by default. **Run logs → Expo
 **View analysis** shows completed rounds, contact pairs, first contact and forum opening, decisions with communication or workspace opportunities, reply outcomes, and cross-author merges. Inference diagnostics count thinking retries, reported output limits, and timeouts. Reply timing starts with first exposure and counts the recipient's own turns. Signal statistics count distinct answered deliveries and show additional replies in older runs separately. Review evidence can identify whether a comment was present in the observation preceding an edit.
 
 **Copy run setup** loads the original starting lineup, prompts, custom spawn locations, geometry, seed, and scheduling into **New run**. Enter API keys again for hosted models. New logs include the application version and a build fingerprint. To study an intervention, run one quiet baseline and repeat it with a selected-recipient signal and a broadcast at the same round. Repeat across seeds and report which opportunities actually arose in each run.
+
+## Agent memory
+
+Terrarium includes a persistent, per-agent memory system that lets agents retain experiences across turns without prescribing goals or behaviour. Memory is configured per run through **New run → Memory mode** (or via the `memory_config` field when starting a run programmatically).
+
+### Memory modes
+
+| Mode | Behaviour |
+| --- | --- |
+| **Disabled** | No memory system. Agents only see the current observation. |
+| **Original** | Existing behaviour only: the `remember` action saves notes visible in the observation. No automatic retrieval. |
+| **Working memory** | Recent actions, observations, and messages are kept in a configurable token budget and included in each agent's observation context. |
+| **History** | Full conversation history within model limits (handled by existing context truncation). No automatic retrieval. |
+| **Episodic** | Meaningful experiences (actions, encounters, messages) are automatically recorded with round, turn, location, and involved agents. Retrieved by relevance and recency. |
+| **Semantic** | Agents accumulate beliefs and discoveries with provenance (observation, assumption, or claim). Retrieved by semantic similarity using local TF-IDF embeddings. |
+| **Full** | All memory types (working, episodic, semantic, voluntary) with automatic retrieval and consolidation. |
+
+### Memory types
+
+* **Working memory** — recent actions, observations, messages, and outcomes, kept inside a configurable token budget and automatically included in each agent's context.
+* **Episodic memory** — automatically recorded experiences with timestamps, round numbers, locations, involved agents, and references to original events. Agents can retrieve experiences from any previous round.
+* **Semantic memory** — accumulated knowledge, beliefs, and discoveries with provenance. Beliefs are not treated as objectively correct and can be updated, contradicted, or forgotten.
+* **Voluntary memory** — the existing `remember` action. Agents can create, search, update, and delete personal notes. Never forced.
+
+### Automatic retrieval
+
+Before each inference, relevant memories are retrieved using semantic similarity, recency, retrieval frequency, relevance to the current observation, and agent-assigned importance. Retrieval uses local TF-IDF embeddings (no API calls). Retrieved memories are supplied within a configurable token budget.
+
+### Consolidation
+
+Older episodic experiences are periodically consolidated into compact summaries. Original events are preserved in persistent storage. Consolidation frequency is configurable.
+
+### Persistence
+
+All memories are stored in the same SQLite database as the run state (`.terrarium/terrarium.sqlite3` by default, or `TERRARIUM_DB`). Memories survive context truncation, model changes, application restarts, simulation pauses, and save/load cycles.
+
+### Research interface
+
+The observer console includes a **Memory** panel that shows, for each agent: stored memories, memory type, creation round, provenance, retrieval frequency, and token consumption. Inspection does not notify or influence the agent.
+
+### JSONL logging
+
+Run logs record memory creation, retrieval, modification, deletion, consolidation, retrieval scores, context truncation, memory-related token usage, and the exact memories supplied to each inference.
 
 ## Configuration and troubleshooting
 

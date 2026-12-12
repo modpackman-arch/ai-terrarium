@@ -4,7 +4,7 @@ import secrets
 from collections import Counter
 from itertools import combinations
 
-from . import messages, social, workspace
+from . import memory, messages, social, workspace
 from .abilities import contact
 from .habitat import HEIGHT, WIDTH, dimensions
 from .text import FREE_TEXT, PAGE_NUMBER, PREVIEW_CHARS, page_count, page_text, preview, valid_page
@@ -67,7 +67,6 @@ LOCAL_RUN_MODES = {"model", "mixed"}
 MAX_TURNS = 2400
 MAX_ATTEMPTS = 2500
 DEFAULT_THINKING_TOKENS = 256
-MAX_THINKING_TOKENS = 1024
 SECONDS = 8 * 60 * 60
 
 
@@ -145,8 +144,9 @@ def add_agent(run, provider, budget, model=None, *, spawn=None):
 
 
 def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2, *,
-               width=WIDTH, height=HEIGHT, spawns=(), round_limit=None, coordinate_hint=True,
-               thinking_tokens=DEFAULT_THINKING_TOKENS, workspace_width=None, workspace_height=None):
+               width=WIDTH, height=HEIGHT, spawns=(), round_limit=None,
+               thinking_tokens=DEFAULT_THINKING_TOKENS, workspace_width=None, workspace_height=None,
+               memory_config=None):
     sites = spawn_sites(width, height)
     random.Random(seed).shuffle(sites)
     if spawns and len(spawns) != count:
@@ -172,12 +172,17 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
         "seed": seed, "width": width, "height": height, "vision_radius": VISION_RADIUS,
         "workspace_width": workspace_width, "workspace_height": workspace_height,
         "mode": mode, "parallel": parallel, "local_slots": local_slots,
-        "round_limit": round_limit, "coordinate_hint": coordinate_hint, "thinking_tokens": thinking_tokens,
+        "round_limit": round_limit, "thinking_tokens": thinking_tokens,
         "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
         "files": {}, "signal_count": 0, "round": 1, "cursor": 0, "turns": 0, "attempts": 0,
         "started": now, "deadline": now + SECONDS, "status": "running",
         "reason": "", "epoch": 0, "errors": 0,
+        "memory_config": memory_config,
     }
+    # Resolve the memory configuration at run start, applying defaults, so the
+    # exported config is never null when automatic memory retrieval is active.
+    run["memory_config"] = memory.memory_config({"memory_config": run.get("memory_config")})
+
     if manual:
         run["spawns"] = [list(spawn) if spawn is not None else None for spawn in spawns]
     return run
@@ -352,7 +357,6 @@ def nearby_agents(run, agent):
 
 def observe(run, agent, options):
     person = run["agents"][agent]
-    origin_x, origin_y = person["origin"]
     x, y = person["x"], person["y"]
     inbox = [messages.agent_view(run, agent, item) for item in messages.visible(run, agent)]
     inbox = [preview(item) for item in inbox]
@@ -360,13 +364,11 @@ def observe(run, agent, options):
     # message before an agent's next observation.
     signals = [preview(signal_view(person, signal)) for signal in visible_signals(person)]
     view = {
-        "location": [x - origin_x, y - origin_y],
+        "location": [x, y],
         "terrain": ground(run["seed"], x, y) if [x, y] != person["origin"] else "meadow",
         "actions": options,
         "action_help": {name: ACTION_HELP[name] for name in options},
     }
-    if run.get("coordinate_hint"):
-        view["location_reference"] = "relative to your starting tile"
     marks = [preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
         ("nearby_agents", nearby_agents(run, agent)), ("marks", marks),
@@ -584,4 +586,5 @@ def observer_state(run):
         "workspace": workspace.observer_view(run),
         "board": social.observer_view(run),
         "group_links": [{"ref": ref, "groups": link["groups"]} for ref, link in run.get("group_links", {}).items()],
+        "memory_config": run.get("memory_config"),
     }
