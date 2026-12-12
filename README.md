@@ -84,7 +84,7 @@ You can also send anonymous **Signals** to selected agents or everyone, immediat
 
 ## Memory modes
 
-Memory is configured per run. Automatic retrieval uses local methods by default; Ollama neural embeddings are an optional backend.
+Memory is configured per run. Automatic retrieval uses local TF-IDF matching by default; Ollama neural embeddings are an optional backend.
 
 | Mode | What it does |
 | --- | --- |
@@ -97,6 +97,16 @@ Memory is configured per run. Automatic retrieval uses local methods by default;
 | **Full** | Combines working, episodic, semantic, and voluntary memories with retrieval and consolidation. |
 
 The **Memory** panel lets you inspect stored memories, provenance, retrieval, and token usage without notifying the agent.
+
+### Neural embedding retrieval
+
+To use neural embeddings for automatic memory retrieval, start Ollama and download the default embedding model:
+
+```sh
+ollama pull nomic-embed-text
+```
+
+In **New run → Memory**, choose **Ollama neural embeddings (local)** as the **Semantic retrieval backend**. Ollama embeds the current observation and candidate memories; memory vectors are cached in the run database. Embedding runs locally and does not use a hosted embedding API. This backend requires the Ollama engine. If Ollama or the model is unavailable, or another local engine is selected, retrieval automatically falls back to TF-IDF so the run can continue.
 
 ## Observe and compare runs
 
