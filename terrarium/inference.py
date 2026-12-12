@@ -108,12 +108,14 @@ def model_view(
     def memory_tokens(memories):
         return estimate_tokens(encode(memories)) if memories else 0
 
-    # Reserve memory context first. Highest relevance is retained; the lowest
-    # relevance item is removed until the memory set fits its token allowance.
+    # Include the serialized metadata in the budget. A record that cannot fit
+    # even on its own must not crowd out smaller, lower-ranked memories.
     memories = view.get("recalled_memories")
     if isinstance(memories, list):
+        limit = min(available, max(0, int(memory_budget)))
+        memories[:] = [item for item in memories if memory_tokens([item]) <= limit]
         memories.sort(key=lambda item: item.get("score", 0.0), reverse=True)
-        while memories and memory_tokens(memories) > max(0, int(memory_budget)):
+        while memories and memory_tokens(memories) > limit:
             memories.pop()
         if not memories:
             view.pop("recalled_memories", None)
@@ -293,7 +295,7 @@ def demo_action(view, person, width, height):
     center_x, center_y = width // 2, height // 2
     if person["turns"] % 12 == 0:
         return {"action": "mark", "text": "This is the place where I stopped to look around."}
-    if person["turns"] % 7 == 1:
+    if "inspect" in options and person["turns"] % 7 == 1:
         return {"action": "inspect"}
     if "answer_mark" in options and person["turns"] % 7 == 2:
         return {"action": "answer_mark", "to": options["answer_mark"]["to"][-1], "text": "I found this mark."}

@@ -69,10 +69,13 @@ class Storage:
         payloads = [encode(event) for event in events]
         self.db.executemany("INSERT INTO events(run_id, event) VALUES (?, ?)",
                             [(run["id"], payload) for payload in payloads])
-        run["log_bytes"] += sum(len(payload.encode("utf-8")) for payload in payloads)
+        added_bytes = sum(len(payload.encode("utf-8")) for payload in payloads)
         state = {key: value for key, value in run.items() if key not in ("id", "log_bytes")}
-        self.db.execute("UPDATE runs SET state=?, log_bytes=? WHERE id=?",
-                        (encode(state), run["log_bytes"], run["id"]))
+        # Memory and model events may have been appended since this state was loaded.
+        run["log_bytes"] = self.db.execute(
+            "UPDATE runs SET state=?, log_bytes=log_bytes+? WHERE id=? RETURNING log_bytes",
+            (encode(state), added_bytes, run["id"]),
+        ).fetchone()[0]
 
     def channel_messages(self, run_id, kind, ref=None):
         sql = "SELECT seq, event FROM events WHERE run_id=? AND json_extract(event, '$.kind')=?"

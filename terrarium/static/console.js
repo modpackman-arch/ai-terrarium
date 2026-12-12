@@ -490,21 +490,18 @@ function renderScheduledSignals() {
 }
 
 async function renderMemory() {
-  if (!state.id) {
-    el("memory").hidden = true;
-    return;
-  }
-  if (el("memory").hidden) return;
   const id = state.id;
+  el("memory").hidden = !id;
+  if (!id) return;
+  const key = JSON.stringify([id, state.turns, state.attempts, selectedMemoryAgent]);
+  if (key === memoryKey) return;
+  memoryKey = key;
   const request = ++memoryRequest;
   try {
     const data = await api("/api/runs/" + id + "/memory");
     if (request !== memoryRequest || id !== state.id) return;
     const {agents: agentStats, config} = data;
-    const agentIds = Object.keys(agentStats);
-    const key = JSON.stringify([id, agentIds, selectedMemoryAgent, config]);
-    if (key === memoryKey && !el("memory-agent-detail").hidden) return;
-    memoryKey = key;
+    const agentIds = Object.keys(agentStats).sort();
     // Memory config
     const configDiv = el("memory-config");
     const modeLabel = {
@@ -522,13 +519,18 @@ async function renderMemory() {
     );
     // Agent picker
     const picker = el("memory-agent-picker");
-    picker.hidden = !agentIds.length;
+    picker.hidden = false;
     picker.replaceChildren(...agentIds.map(agentId => {
       const stats = agentStats[agentId];
       const entry = node("article");
       entry.dataset.agent = agentId;
       if (selectedMemoryAgent === agentId) entry.classList.add("selected");
-      entry.onclick = () => { selectedMemoryAgent = agentId; renderMemory(); };
+      entry.onclick = () => {
+        if (selectedMemoryAgent === agentId) return;
+        selectedMemoryAgent = agentId;
+        el("memory-agent-detail").hidden = true;
+        renderMemory();
+      };
       const totalTokens = stats.total_tokens || 0;
       const totalRet = stats.total_retrievals || 0;
       entry.append(
@@ -545,16 +547,14 @@ async function renderMemory() {
       detail.hidden = true;
       return;
     }
-    detail.hidden = false;
-    const stats = agentStats[selectedMemoryAgent];
-    const memRequest = ++memoryRequest;
     try {
       const agentData = await api("/api/runs/" + id + "/memory/" + selectedMemoryAgent);
-      if (memRequest !== memoryRequest || id !== state.id) return;
-      const {memories, stats: agentStats2} = agentData;
-      const byProvenance = Object.entries(agentStats2.by_provenance || {}).map(([p, c]) => p + ": " + c).join(", ");
+      if (request !== memoryRequest || id !== state.id) return;
+      const {memories, stats} = agentData;
+      const byProvenance = Object.entries(stats.by_provenance || {}).map(([p, c]) => p + ": " + c).join(", ");
       const earliest = stats.earliest_round;
       const latest = stats.latest_round;
+      detail.hidden = false;
       detail.replaceChildren(
         node("strong", "Agent " + selectedMemoryAgent + " · Memory detail"),
         node("p", "Total · " + stats.total_memories + " · Tokens · " + stats.total_tokens + " · Retrievals · " + stats.total_retrievals),
@@ -581,10 +581,16 @@ async function renderMemory() {
       );
       if (!memories.length) detail.append(node("p", "No stored memories.", "memory-empty"));
     } catch (error) {
-      if (memRequest === memoryRequest && id === state.id) detail.replaceChildren(node("p", error.message, "error"));
+      if (request === memoryRequest && id === state.id) {
+        memoryKey = "";
+        detail.hidden = false;
+        detail.replaceChildren(node("p", error.message, "error"));
+      }
     }
   } catch (error) {
     if (request === memoryRequest && id === state.id) {
+      memoryKey = "";
+      el("memory-agent-picker").hidden = false;
       el("memory-agent-picker").replaceChildren(node("p", error.message, "error"));
     }
   }
@@ -778,6 +784,11 @@ function update(payload) {
     cursor = 0;
     el("feed").scrollTop = 0;
     selected = null;
+    selectedMemoryAgent = null;
+    memoryKey = "";
+    el("memory-agent-picker").hidden = true;
+    el("memory-config").hidden = true;
+    el("memory-agent-detail").hidden = true;
     selectedFile = null;
     fileHistory = null;
     versionKey = "";
@@ -1146,6 +1157,7 @@ el("copy-run").onclick = async () => {
     el("schedule").value = setup.parallel ? "parallel" : "serial";
     el("slots").value = setup.local_slots;
     el("reason").checked = setup.reasoning;
+    el("disable-inspect-terrain").checked = setup.disable_inspect_terrain ?? false;
     el("round-limit").value = setup.round_limit ?? "";
     el("thinking-tokens").value = setup.thinking_tokens ?? 256;
     el("memory-mode").value = setup.memory_config?.mode ?? "full";
@@ -1323,10 +1335,11 @@ el("run-form").onsubmit = async event => {
   try {
     const next = await api("/api/runs", {
       mode: el("mode").value, seed: Number(el("seed").value),
-      width: Number(el("map-width").value), height: Number(el("map-height").value),
-      workspace_width: el("workspace-width").valueAsNumber || null,
-      workspace_height: el("workspace-height").valueAsNumber || null,
+       width: Number(el("map-width").value), height: Number(el("map-height").value),
+       workspace_width: el("workspace-width").valueAsNumber || null,
+       workspace_height: el("workspace-height").valueAsNumber || null,
       agents: Number(el("initial").value), reasoning: el("reason").checked,
+      disable_inspect_terrain: el("disable-inspect-terrain").checked,
       round_limit: el("round-limit").value ? el("round-limit").valueAsNumber : null,
       thinking_tokens: el("thinking-tokens").valueAsNumber || 256,
       parallel: el("schedule").value === "parallel", local_slots: Number(el("slots").value),

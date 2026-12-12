@@ -87,6 +87,13 @@ def ground(seed, x, y):
     return "ridge"
 
 
+def visible_terrain(run, person):
+    if run.get("disable_inspect_terrain"):
+        return None
+    x, y = person["x"], person["y"]
+    return "meadow" if [x, y] == person["origin"] else ground(run["seed"], x, y)
+
+
 def new_agent(x, y, joined=1, provider=None, budget=0, model=None):
     return {
         "x": x, "y": y, "origin": [x, y], "notes": [], "contacts": [], "sight": [],
@@ -140,13 +147,15 @@ def add_agent(run, provider, budget, model=None, *, spawn=None):
     agent = f"{len(run['agents']) + 1:02}"
     x, y = spawn
     run["agents"][agent] = new_agent(x, y, run["round"] + 1, provider, budget, model)
+    if run.get("disable_inspect_terrain"):
+        workspace.discover(run, run["agents"][agent])
     return agent
 
 
 def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2, *,
                width=WIDTH, height=HEIGHT, spawns=(), round_limit=None,
                thinking_tokens=DEFAULT_THINKING_TOKENS, workspace_width=None, workspace_height=None,
-               memory_config=None):
+               memory_config=None, disable_inspect_terrain=False):
     sites = spawn_sites(width, height)
     random.Random(seed).shuffle(sites)
     if spawns and len(spawns) != count:
@@ -174,6 +183,7 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
         "mode": mode, "parallel": parallel, "local_slots": local_slots,
         "round_limit": round_limit, "thinking_tokens": thinking_tokens,
         "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
+        "disable_inspect_terrain": disable_inspect_terrain,
         "files": {}, "signal_count": 0, "round": 1, "cursor": 0, "turns": 0, "attempts": 0,
         "started": now, "deadline": now + SECONDS, "status": "running",
         "reason": "", "epoch": 0, "errors": 0,
@@ -182,6 +192,10 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
     # Resolve the memory configuration at run start, applying defaults, so the
     # exported config is never null when automatic memory retrieval is active.
     run["memory_config"] = memory.memory_config({"memory_config": run.get("memory_config")})
+
+    if disable_inspect_terrain:
+        for person in agents.values():
+            workspace.discover(run, person)
 
     if manual:
         run["spawns"] = [list(spawn) if spawn is not None else None for spawn in spawns]
@@ -215,6 +229,11 @@ def advance(run, agent, action):
 
 def mark_at(run, agent):
     person = run["agents"][agent]
+    if run.get("disable_inspect_terrain"):
+        return [
+            (ref, mark) for ref, mark in run["marks"].items()
+            if (mark["x"], mark["y"]) == (person["x"], person["y"])
+        ][-6:]
     return [
         (ref, mark) for ref, mark in run["marks"].items()
         if ref in person["sight"]
@@ -238,7 +257,8 @@ def choices(run, agent):
     marks = [ref for ref, _ in mark_at(run, agent)]
     groups = membership(run, agent)
     invites = invite_list(run, agent)
-    options = {"wait": {}, "inspect": {}, **({"move": {"direction": steps}} if steps else {}),
+    options = {"wait": {}, **({} if run.get("disable_inspect_terrain") else {"inspect": {}}),
+               **({"move": {"direction": steps}} if steps else {}),
                "mark": {"text": FREE_TEXT}, "remember": {"text": FREE_TEXT}}
     if marks:
         options["answer_mark"] = {"to": marks, "text": FREE_TEXT}
@@ -365,10 +385,11 @@ def observe(run, agent, options):
     signals = [preview(signal_view(person, signal)) for signal in visible_signals(person)]
     view = {
         "location": [x, y],
-        "terrain": ground(run["seed"], x, y) if [x, y] != person["origin"] else "meadow",
         "actions": options,
         "action_help": {name: ACTION_HELP[name] for name in options},
     }
+    if terrain := visible_terrain(run, person):
+        view["terrain"] = terrain
     marks = [preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
         ("nearby_agents", nearby_agents(run, agent)), ("marks", marks),
@@ -498,6 +519,8 @@ def apply(run, agent, action, ref, *, nearby=None, file_bases=None):
         person["y"] += dy
         person["sight"] = []
         event["direction"] = action["direction"]
+        if run.get("disable_inspect_terrain") and workspace.discover(run, person):
+            event["workspace_found"] = True
     elif kind == "inspect":
         person["sight"] = [
             ref for ref, mark in run["marks"].items()
@@ -574,6 +597,7 @@ def observer_state(run):
         "parallel": run.get("parallel", False),
         "round_limit": run.get("round_limit"),
         "local_slots": run.get("local_slots", 1),
+        "disable_inspect_terrain": run.get("disable_inspect_terrain", False),
         "agents": [
             {**{key: person[key] for key in ("x", "y", "origin", "last", "turns", "notes", "contacts", "provider", "budget", "calls", "joined")}, "id": agent, "model": person.get("model")}
             for agent, person in run["agents"].items()

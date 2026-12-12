@@ -147,6 +147,9 @@ class _TfidfIndex:
         self._next_id = 0
 
     def add(self, doc_id: int, text: str) -> None:
+        # A newly written entry may already be indexed when the store loads its history.
+        if doc_id in self._documents:
+            self.remove(doc_id)
         toks = _tokens(text)
         self._documents[doc_id] = toks
         for term in set(toks):
@@ -753,8 +756,8 @@ class MemoryStore:
         chosen: list[MemoryEntry] = []
         used = 0
         for entry in entries:
-            if used + entry.token_count > token_budget and chosen:
-                break
+            if used + entry.token_count > token_budget:
+                continue
             chosen.append(entry)
             used += entry.token_count
         # Return in chronological order (oldest first) for reading.
@@ -927,7 +930,7 @@ class MemoryStore:
             if len(chosen) >= max_count:
                 diagnostic["reason"] = "max_count"
                 continue
-            if used + entry.token_count > token_budget and chosen:
+            if used + entry.token_count > token_budget:
                 diagnostic["reason"] = "token_budget"
                 continue
             type_budget = (type_token_budgets or {}).get(entry.memory_type)

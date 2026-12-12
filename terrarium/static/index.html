@@ -172,8 +172,8 @@
       </section>
       <section class="panel memory-panel" id="memory" aria-labelledby="memory-heading" tabindex="-1">
         <div class="panel-head"><div><h2 id="memory-heading">Memory</h2><p id="memory-meta">Per-agent memory inspector.</p></div></div>
-        <div id="memory-agent-picker" class="compact-list" hidden></div>
-        <div id="memory-config" class="compact-list" hidden></div>
+        <div id="memory-agent-picker" class="compact-list memory-agent-picker" hidden></div>
+        <dl id="memory-config" class="memory-config" hidden></dl>
         <div id="memory-agent-detail" class="memory-agent-detail" hidden></div>
       </section>
       </div>
@@ -244,6 +244,8 @@
         </details>
         <h3 class="form-heading">Agent observations</h3>
         <label class="toggle"><input type="checkbox" id="reason" checked> Request and record model reasoning when available</label>
+        <label class="toggle"><input type="checkbox" id="disable-inspect-terrain"> Disable Inspect and terrain labels</label>
+        <p class="hint">Without inspection, marks are revealed automatically when an agent enters their tile.</p>
         <div id="thinking-field">
           <label for="thinking-tokens">Local output token limit with thinking</label>
           <input type="number" id="thinking-tokens" min="64" value="256" required>

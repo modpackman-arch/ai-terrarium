@@ -69,6 +69,15 @@ def test_tfidf_similarity():
     assert idx.similarity(99, "anything") == 0.0
 
 
+def test_tfidf_reindexing_a_document_preserves_term_weights():
+    index = _TfidfIndex()
+    index.add(1, "small orchard")
+    index.add(2, "orchard")
+    score = index.similarity(1, "orchard")
+    index.add(2, "orchard")
+    assert index.similarity(1, "orchard") == pytest.approx(score)
+
+
 # ---------------------------------------------------------------------------
 # MemoryStore persistence tests
 # ---------------------------------------------------------------------------
@@ -208,8 +217,15 @@ def test_retrieval_token_budget(tmp_path):
             token_budget=100, max_count=10, use_semantic=True, use_recency=True,
             use_frequency=True, use_importance=True,
         )
-        total = sum(e.token_count for e, _, _ in results)
-        assert total <= 100 + max((e.token_count for e, _, _ in results), default=0)
+        assert not results
+
+        small = mstore.add(agent_id="01", memory_type=WORKING, content="East", round=1)
+        mstore.add(agent_id="01", memory_type=WORKING, content=long_text, round=2, importance=1.0)
+        for budget in (0, 1):
+            expected = [small.id] if budget else []
+            results = mstore.retrieve("01", query_text=long_text, round=3, token_budget=budget)
+            assert [e.id for e, _, _ in results] == expected
+            assert [e.id for e in mstore.get_working_memory("01", budget)] == expected
     finally:
         store.close()
 
@@ -360,6 +376,11 @@ def test_memory_api_endpoints(tmp_path, monkeypatch):
     monkeypatch.setattr("terrarium.server.simulate", dormant)
     path = tmp_path / "api.sqlite3"
     with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
+        for invalid in ({"context_window_tokens": None}, {"embedding_backend": []},
+                        {"mode": "unknown"}, {"retrieval_token_budget": -1}):
+            assert client.post("/api/runs", json={"memory_config": invalid}).status_code == 422
+        assert client.get("/api/runs").json()["runs"] == []
+
         # Start a run with full memory
         start = client.post("/api/runs", json={
             "agents": 2,
@@ -485,6 +506,95 @@ def _move_cycle_mock():
         return json.dumps({"action": "move", "direction": direction}), {}
 
     return action
+
+
+def test_remembered_notes_survive_following_turns_and_feed_retrieval(tmp_path, monkeypatch):
+    notes = ["Head east.", "A long observation. " * 40]
+
+    async def act(inference, keys, run, agent, view, reasoning):
+        index = run["round"] - 1
+        if index < len(notes):
+            return encode({"action": "remember", "text": notes[index]}), {}
+        return encode({"action": "wait"}), {}
+
+    monkeypatch.setattr(server_mod, "select_action", act)
+    path = tmp_path / "notes.sqlite3"
+    store = Storage(path)
+    try:
+        run = store.create(create_run(41, 1, "model", time.time()), {"kind": "started"})
+        asyncio.run(_simulate_rounds(store, path, 3))
+        assert store.load()["turns"] == 3
+        view = [e["view"] for e in store.events(run["id"]) if e["kind"] == "observation"][-1]
+        short, preview = view["memory"]
+        assert short == notes[0] and preview["truncated"]
+        query = server_mod._memory_query_text(view)
+        assert f"note: {short}" in query and f"note: {preview['text']}" in query
+        assert view["recalled_memories"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_action_memory_uses_only_terrain_visible_to_agent(tmp_path, monkeypatch, hidden):
+    async def mark(*args):
+        return encode({"action": "mark", "text": "Start"}), {}
+
+    monkeypatch.setattr(server_mod, "select_action", mark)
+    path = tmp_path / "terrain.sqlite3"
+    store = Storage(path)
+    try:
+        run = create_run(41, 1, "model", time.time(), spawns=[(0, 0)], disable_inspect_terrain=hidden)
+        store.create(run, {"kind": "started"})
+        asyncio.run(_simulate_rounds(store, path, 1))
+        events = store.events(run["id"])
+        view = next(e["view"] for e in events if e["kind"] == "observation")
+        memories = [e["content"] for e in events if e["kind"] == "memory_created"]
+        assert memories
+        if hidden:
+            assert "terrain" not in view and all("terrain" not in text for text in memories)
+        else:
+            assert all(f"terrain {view['terrain']}" in text for text in memories)
+    finally:
+        store.close()
+
+
+def test_recording_failure_logs_action_and_allows_next_turn(tmp_path, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("Recording unavailable")
+
+    monkeypatch.setattr(server_mod, "_record_action_memory", fail)
+    monkeypatch.setattr(server_mod, "select_action", _move_cycle_mock())
+    path = tmp_path / "recording.sqlite3"
+    store = Storage(path)
+    try:
+        run = store.create(create_run(41, 1, "model", time.time()), {"kind": "started"})
+        asyncio.run(_simulate_rounds(store, path, 2))
+        assert store.load()["turns"] == 2
+        errors = [e for e in store.events(run["id"]) if e["kind"] == "memory_recording_failed"]
+        assert [(e["round"], e["action"]) for e in errors] == [(1, "move"), (2, "move")]
+        assert "Recording unavailable" in errors[0]["text"]
+    finally:
+        store.close()
+
+
+def test_memory_event_failure_is_reported_if_logging_recovers(tmp_path, monkeypatch):
+    store = Storage(tmp_path / "event.sqlite3")
+    try:
+        run = store.create(create_run(41, 1, "model", time.time()), {"kind": "started"})
+        append = store.append_event
+
+        def fail_once(run_id, event):
+            if event["kind"] == "memory_created":
+                raise RuntimeError("Temporary error")
+            append(run_id, event)
+
+        monkeypatch.setattr(store, "append_event", fail_once)
+        server_mod.log_memory_event(store, run["id"], "01", "created", round_num=1)
+        failure = store.events(run["id"])[-1]
+        assert failure["kind"] == "memory_event_failed"
+        assert failure["operation"] == "created"
+    finally:
+        store.close()
 
 
 # --- Fix 1: round and turn tracking ---------------------------------------
@@ -1158,6 +1268,16 @@ def test_model_view_terminates_with_single_oversized_memory():
     assert "actions" in result
 
 
+def test_model_view_skips_oversized_record_and_keeps_smaller_memory():
+    from terrarium.inference import model_view
+
+    large = {"id": 1, "content": "x" * 98, "score": 1.0}
+    small = {"id": 2, "content": "Fits", "score": 0.8}
+    view = {"actions": {"wait": {}}, "recalled_memories": [large, small]}
+    assert estimate_tokens(large["content"]) <= 30 < estimate_tokens(encode([large]))
+    assert model_view(view, memory_budget=30)["recalled_memories"] == [small]
+
+
 # --- Defect 2: lowest-relevance memories removed first ----------------------
 
 def test_model_view_removes_lowest_relevance_memory_first():
@@ -1458,6 +1578,36 @@ def test_retrieval_uses_count_budget_and_logs_candidate_exclusions(tmp_path):
         assert {item["reason"] for item in excluded} == {"max_count"}
         assert diagnostics[0]["max_count"] == 10
         assert diagnostics[0]["token_budget"] == 1024
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("settings", [{"retrieval_count": 0}, {"retrieval_token_budget": 0}, {}])
+def test_no_retrieval_or_embeddings_for_disabled_recall_or_offline_agents(tmp_path, monkeypatch, settings):
+    class Local:
+        engine = "ollama"
+
+        async def embed(self, texts, model):
+            pytest.fail("Disabled retrieval and offline agents should skip embeddings")
+
+    async def wait(*args):
+        return encode({"action": "wait"}), {}
+
+    monkeypatch.setattr(server_mod, "select_action", wait)
+    path = tmp_path / "no-recall.sqlite3"
+    store = Storage(path)
+    try:
+        run = create_run(41, 1, "model" if settings else "api", time.time(),
+                         memory_config={"embedding_backend": "ollama", **settings})
+        if not settings:
+            run["agents"]["01"].update(provider="openai", budget=1, calls=1)
+        store.create(run, {"kind": "started"})
+        mstore = server_mod._memory_store(store, run["id"])
+        mstore.add(agent_id="01", memory_type=EPISODIC, content="A trail", round=1)
+        decision = asyncio.run(server_mod.request_turn(store, Local(), path, {}, run, "01"))
+        assert decision.offline == (not settings)
+        assert "recalled_memories" not in decision.view
+        assert not mstore.retrieval_history("01")
     finally:
         store.close()
 

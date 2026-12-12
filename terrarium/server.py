@@ -8,7 +8,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypedDict
 
 import httpx
 import uvicorn
@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, SecretStr, StrictInt
+from pydantic import BaseModel, Field, FiniteFloat, NonNegativeInt, PositiveInt, SecretStr, StrictInt
 
 from . import abilities, analysis, messages, memory, run_setup, workspace
 from .habitat import HEIGHT, MAX_SIDE, MIN_HEIGHT, MIN_WIDTH, WIDTH, dimensions
@@ -29,9 +29,9 @@ from .storage import MAX_RUN_BYTES, Storage
 from .world import (
     DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, MAX_AGENTS, MAX_ATTEMPTS, MAX_LOCAL_AGENTS,
     MAX_TURNS, SYSTEM_PROMPT,
-    acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run, ground,
+    acknowledge_signals, action_error, add_agent, advance, apply, choices, create_run,
     observe, nearby_destinations, observer_state, remaining_agents, round_agents, send_signal,
-    tile_encounters,
+    tile_encounters, visible_terrain,
 )
 
 STATIC = Path(__file__).with_name("static")
@@ -83,6 +83,24 @@ class LocalStarter(AgentPrompt):
     count: int = Field(1, ge=1, le=MAX_LOCAL_AGENTS)
 
 
+class MemoryOptions(TypedDict, total=False):
+    mode: Literal["disabled", "original", "working", "history", "episodic", "semantic", "full"]
+    token_budget: NonNegativeInt
+    working_token_budget: NonNegativeInt
+    context_window_tokens: PositiveInt
+    retrieval_count: NonNegativeInt
+    retrieval_token_budget: NonNegativeInt
+    retrieval_diversity: FiniteFloat
+    consolidation_frequency: NonNegativeInt
+    max_working_entries: NonNegativeInt
+    max_episodic_entries: NonNegativeInt
+    max_semantic_entries: NonNegativeInt
+    auto_create: bool
+    use_embeddings: bool
+    embedding_backend: Literal["tfidf", "feature_hash", "ollama"]
+    embedding_model: str
+
+
 class Start(BaseModel):
     seed: int = Field(41, ge=0, le=2147483647)
     width: int = Field(WIDTH, ge=MIN_WIDTH, le=MAX_SIDE)
@@ -99,7 +117,8 @@ class Start(BaseModel):
     spawns: list[Spawn | None] = Field(default_factory=list, max_length=MAX_AGENTS)
     round_limit: int | None = Field(None, ge=1, le=MAX_TURNS)
     thinking_tokens: int = Field(DEFAULT_THINKING_TOKENS, ge=64)
-    memory_config: dict | None = Field(None, max_length=512)
+    memory_config: MemoryOptions | None = None
+    disable_inspect_terrain: bool = False
 
 
 class WarmLocal(BaseModel):
@@ -216,7 +235,7 @@ def log_memory_event(store, run_id: int, agent: str, kind: str, round_num: int |
         try:
             store.append_event(
                 run_id,
-                event("memory_event_failed", agent=agent, kind=kind, round=round_num,
+                event("memory_event_failed", agent=agent, operation=kind, round=round_num,
                       text=f"failed to log memory event {kind}"),
             )
         except Exception:
@@ -239,8 +258,9 @@ def _memory_query_text(observation: dict) -> str:
         for mark in observation["marks"]:
             parts.append(f"mark: {mark.get('text', '')}")
     if "memory" in observation:
-        for mem in observation["memory"]:
-            parts.append(f"note: {mem.get('text', '')}")
+        for note in observation["memory"]:
+            text = note if isinstance(note, str) else note["text"]
+            parts.append(f"note: {text}")
     if "signals" in observation:
         for sig in observation["signals"]:
             parts.append(f"signal: {sig.get('text', '')}")
@@ -253,6 +273,12 @@ def _memory_query_text(observation: dict) -> str:
             else:
                 parts.append(f"file {f}")
     return " ".join(parts)
+
+
+def _retrieval_enabled(cfg):
+    return (cfg["mode"] not in ("disabled", "original", "history")
+            and cfg["retrieval_count"] > 0 and cfg["retrieval_token_budget"] > 0
+            and (cfg["mode"] != "working" or cfg["working_token_budget"] > 0))
 
 
 def _memory_retrieval_policy(mode: str):
@@ -284,7 +310,7 @@ async def _ollama_memory_embeddings(inference, store, snapshot, agent, observati
     if getattr(inference, "engine", None) != "ollama":
         return fallback("engine_mismatch")
     mode = cfg["mode"]
-    if mode in ("disabled", "original", "history"):
+    if not _retrieval_enabled(cfg):
         return fallback("retrieval_mode_disabled")
     person = snapshot["agents"][agent]
     if snapshot["mode"] == "demo" and not person.get("provider"):
@@ -360,10 +386,7 @@ def _inject_memories(store, snapshot, agent, observation: dict, neural_embedding
         return []
     mem_cfg = memory.memory_config(snapshot)
     mem_mode = mem_cfg["mode"]
-    if mem_mode in ("disabled", "original", "history"):
-        # "original" = existing notes-only behavior; "history" = full view
-        # within model limits (handled by model_view truncation). No automatic
-        # retrieval for these modes.
+    if not _retrieval_enabled(mem_cfg):
         return []
     mstore = _memory_store(store, snapshot["id"])
     query_text = _memory_query_text(observation)
@@ -541,7 +564,7 @@ def _record_action_memory(store, run, agent: str, result: dict, person: dict,
     mstore.ensure_schema()
     kind = result["kind"]
     x, y = person["x"], person["y"]
-    terrain = ground(run["seed"], x, y)
+    terrain = visible_terrain(run, person)
 
     content = _action_summary(kind, result, person, terrain=terrain)
 
@@ -670,6 +693,8 @@ def record_response(store, run_id, started, identity, **details):
 
 async def request_turn(store, inference, path, keys, snapshot, agent):
     person = snapshot["agents"][agent]
+    if not available(person, agent, keys):
+        return Decision(offline=True)
     system_prompt = person.get("system_prompt", SYSTEM_PROMPT)
     options = choices(snapshot, agent)
     observation = observe(snapshot, agent, options)
@@ -863,7 +888,7 @@ def commit_turn(store, run, keys, agent, decision):
             # Memory recording must never block the simulation; log the failure
             # instead of silently discarding it.
             log_memory_event(store, run["id"], agent, "recording_failed", round_num=round_num,
-                             kind=result["kind"], text=f"{type(exc).__name__}: {exc}")
+                             action=result["kind"], text=f"{type(exc).__name__}: {exc}")
     return {**result, "turn": run["turns"]}
 
 
@@ -1186,7 +1211,8 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
                              width=data.width, height=data.height, spawns=data.spawns, round_limit=data.round_limit,
                              thinking_tokens=data.thinking_tokens,
                              workspace_width=data.workspace_width, workspace_height=data.workspace_height,
-                             memory_config=memory.memory_config({"memory_config": data.memory_config}))
+                             memory_config=data.memory_config,
+                             disable_inspect_terrain=data.disable_inspect_terrain)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         for person, (name, prompt) in zip(run["agents"].values(), local_configs):

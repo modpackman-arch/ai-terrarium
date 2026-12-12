@@ -7,7 +7,7 @@ CONTACT_REASONS = {
 }
 
 REASONS = {
-    "answer_mark": "You found a mark while inspecting a tile.",
+    "answer_mark": "You can see a mark on this tile.",
     "say_nearby": "Someone is within speaking range.",
     "reply_message": "You received a message you can reply to.",
     "read_text": "A visible item has more text than its preview shows.",
@@ -61,8 +61,12 @@ def unlocked(person, options):
         # A run saved before these notices already exposed its current abilities.
         return {}
     contact_reason = CONTACT_REASONS.get(person.get("first_contact_via"), "You have a known contact.")
-    workspace_reason = ("A contact shared the workspace with you." if person.get("workspace_shared_by")
-                        else "You discovered the workspace by inspecting a tile.")
+    if person.get("workspace_shared_by"):
+        workspace_reason = "A contact shared the workspace with you."
+    elif "inspect" in options:
+        workspace_reason = "You discovered the workspace by inspecting a tile."
+    else:
+        workspace_reason = "You discovered the workspace on this tile."
     reasons = {**REASONS, "direct": contact_reason, "create_group": contact_reason,
                "write_file": workspace_reason, "make_tool": workspace_reason, "propose_work": workspace_reason}
     return {action: reasons[action] for action in options if action in reasons and action not in (seen or [])}

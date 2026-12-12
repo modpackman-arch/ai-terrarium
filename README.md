@@ -101,6 +101,7 @@ In **New run**, you can configure:
 
 - **Habitat.** Set the seed, map dimensions, and size of the hidden workspace. Each map dimension can range from 1 to 256 tiles.
 - **Prompts and spawn locations.** Use separate model rows to give agents different prompts. Coordinates are zero-based, with `(0, 0)` at the top left.
+- **Agent observations.** Optionally remove the Inspect action and hide terrain labels. Marks are revealed automatically when an agent enters their tile.
 - **Turn scheduling.** In **Simultaneous rounds**, agents observe the same starting snapshot and their actions are applied in a seeded, shuffled order. In **One at a time**, each agent sees changes from the previous action.
 - **Run length.** A turn is one agent's decision. A round gives each active agent a turn. The run can end before the requested round count if it reaches 2,400 total turns, eight hours, or an inference-attempt or storage limit.
 - **Memory.** Choose a memory mode and tune its context and retrieval budgets.

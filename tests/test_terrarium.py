@@ -200,6 +200,48 @@ def test_marks_reveal_contacts_and_private_groups_are_scoped():
     assert "Group phrase" not in json.dumps(get_view(run, "02"))
 
 
+def test_disabling_inspect_and_terrain_reveals_marks_on_entry():
+    run = create_run(45, 2, "model", 0, spawns=[(2, 2), (1, 2)],
+                     disable_inspect_terrain=True)
+    initial = get_view(run, "02")
+    assert "terrain" not in initial
+    assert "inspect" not in initial["actions"]
+    assert "inspect" not in initial["action_help"]
+
+    apply(run, "01", {"action": "mark", "text": "A useful clue"}, "clue")
+    assert "marks" not in get_view(run, "02")
+    apply(run, "02", {"action": "move", "direction": "east"}, "move")
+    arrived = get_view(run, "02")
+    assert arrived["marks"] == [{"ref": "clue", "text": "A useful clue"}]
+    assert arrived["actions"]["answer_mark"]["to"] == ["clue"]
+    assert action_error(arrived["actions"], {"action": "inspect"}) == "Action unavailable."
+
+
+def test_scripted_demo_respects_disabled_inspection():
+    from terrarium.inference import demo_action
+
+    run = create_run(41, 1, "demo", 0, spawns=[(0, 0)], disable_inspect_terrain=True)
+    person = run["agents"]["01"]
+    for turn in range(10):
+        view = get_view(run, "01")
+        action = demo_action(view, person, run["width"], run["height"])
+        assert action_error(view["actions"], action) is None
+        apply(run, "01", action, str(turn))
+        advance(run, "01", action["action"])
+    assert person["x"] > 0
+
+
+def test_discovery_notices_respect_disabled_inspection():
+    from terrarium.abilities import unlocked
+
+    run = create_run(41, 2, "model", 0, width=1, height=1, disable_inspect_terrain=True)
+    apply(run, "02", {"action": "mark", "text": "Hello"}, "hello")
+    notices = unlocked(run["agents"]["01"], choices(run, "01"))
+    assert "workspace" in notices["write_file"]
+    assert "mark" in notices["answer_mark"]
+    assert all("inspect" not in reason for reason in notices.values())
+
+
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 def test_provider_requests_and_reasoning_parser(provider):
     system_prompt = "Choose an action and observe the consequences."
@@ -358,6 +400,22 @@ def test_local_reasoning_fallback_counts_both_attempts_and_commits_once(tmp_path
         assert log[2]["reasoning"] == "Observed reasoning."
         assert log[4]["attempt"] == log[5]["attempt"] == log[6]["attempt"] == 2
         assert "Observed reasoning." not in json.dumps(log[4]["view"])
+    finally:
+        store.close()
+
+
+def test_run_log_size_includes_events_appended_between_saves(tmp_path):
+    from terrarium.inference import encode
+    from terrarium.storage import Storage
+
+    store = Storage(tmp_path / "log-size.sqlite3")
+    try:
+        events = [{"kind": "started"}, {"kind": "memory_created", "content": "café"}, {"kind": "move"}]
+        run = store.create(create_run(41, 1, "model", time.time()), events[0])
+        store.append_event(run["id"], events[1])
+        store.save(run, events[2])
+        expected = sum(len(encode(event).encode("utf-8")) for event in events)
+        assert store.load()["log_bytes"] == run["log_bytes"] == expected
     finally:
         store.close()
 

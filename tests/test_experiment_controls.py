@@ -208,13 +208,16 @@ def test_run_setup_preserves_hosted_configuration_without_credentials(tmp_path, 
     with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
         run = client.post("/api/runs", json={
             "mode": "api", "seed": 19, "width": 64, "height": 50, "parallel": False, "reasoning": False,
+            "disable_inspect_terrain": True,
             "hosted": [{"provider": "openrouter", "model": "example/original", "api_key": "test-hosted-key",
                         "system_prompt": "Choose carefully.", "count": 2, "budget": 12}],
         }).json()
+        assert run["disable_inspect_terrain"]
         bundle = client.get(f"/api/runs/{run['id']}/setup").json()
         setup = bundle["setup"]
         assert setup["build"] == bundle["current_build"]
         assert (setup["seed"], setup["height"], setup["parallel"], setup["reasoning"]) == (19, 50, False, False)
+        assert setup["disable_inspect_terrain"] is True
         assert setup["hosted"] == [{"provider": "openrouter", "model": "example/original",
                                      "system_prompt": "Choose carefully.", "count": 2, "budget": 12}]
         assert "test-hosted-key" not in json.dumps(bundle)
