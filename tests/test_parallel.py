@@ -18,13 +18,15 @@ from terrarium.storage import Storage
 
 def test_dedicated_server_does_not_change_desktop_settings(monkeypatch):
     monkeypatch.setenv("OLLAMA_NUM_PARALLEL", "1")
+    monkeypatch.setenv("OLLAMA_MAX_LOADED_MODELS", "1")
     env = parallel.ollama_environment(51001)
     assert env["OLLAMA_HOST"] == "127.0.0.1:51001"
     assert env["OLLAMA_NUM_PARALLEL"] == "4"
-    assert env["OLLAMA_MAX_LOADED_MODELS"] == "1"
+    assert env["OLLAMA_MAX_LOADED_MODELS"] == "2"
     assert env["OLLAMA_CONTEXT_LENGTH"] == "4096"
     assert env["CUDA_VISIBLE_DEVICES"] == "0"
     assert os.environ["OLLAMA_NUM_PARALLEL"] == "1"
+    assert os.environ["OLLAMA_MAX_LOADED_MODELS"] == "1"
 
 
 @pytest.mark.parametrize("vram", [0, 500, 1000])

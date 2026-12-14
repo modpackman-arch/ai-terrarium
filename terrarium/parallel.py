@@ -25,7 +25,8 @@ def ollama_environment(port):
         "OLLAMA_HOST": f"{HOST}:{port}",
         "OLLAMA_NO_CLOUD": "1",
         "CUDA_VISIBLE_DEVICES": "0",
-        "OLLAMA_MAX_LOADED_MODELS": "1",
+        # Keep Qwen resident while Ollama embeds memories with a second model.
+        "OLLAMA_MAX_LOADED_MODELS": "2",
         "OLLAMA_NUM_PARALLEL": str(SLOTS),
         "OLLAMA_CONTEXT_LENGTH": str(CONTEXT),
         "OLLAMA_FLASH_ATTENTION": "1",
