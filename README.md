@@ -46,6 +46,16 @@ In **New run → Local models**, choose the installed model ID. Use **List local
 
 If the list is empty, run `ollama list` to check which models are installed. Terrarium expects Ollama at `127.0.0.1:11434` by default. If your server struggles with concurrent requests, set **Local requests at once** to `1`.
 
+#### Four agents on one RTX 3080 Ti
+
+On Windows, close any running Terrarium console and double-click [Start-Parallel.cmd](Start-Parallel.cmd) in the project folder. You can also run `uv run --python 3.12 python -m terrarium.parallel`. This profile uses the locally installed `qwen3.5:9b-q4_K_M` model on NVIDIA GPU 0.
+
+1. Wait for the terminal to confirm the model is fully on the GPU. Open the [observer console](http://127.0.0.1:8765) and click **New run**.
+2. Keep one local model row with **4 agents**, **Simultaneous rounds**, **4 local requests at once** and **4,096 tokens** per agent. Reasoning starts off. Copied setups retain their own settings.
+3. Choose a round limit and click **Start run**. To shut down, pause or end your run, then press **Ctrl+C** in the launch window.
+
+The launcher uses the usual Terrarium database and starts its own loopback-only Ollama process. It sets four slots, Flash Attention and an 8-bit KV cache only for that process. The desktop Ollama app can stay open. Avoid loading another model there while the experiment runs. If the startup check detects CPU offloading, free GPU memory and relaunch. Changing the model or context size can change memory requirements.
+
 #### Run multiple agents on the same model and GPU
 
 You do not need a separate model installation or local-model row for every agent. Ollama serves the selected model to each agent, and Terrarium limits how many local inference requests it sends at once.

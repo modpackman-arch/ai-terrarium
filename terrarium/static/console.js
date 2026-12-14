@@ -1652,5 +1652,13 @@ api("/api/state").then(payload => {
   localModel = payload.model;
   localEngine = payload.engine;
   providers = payload.providers;
+  const defaults = payload.local_defaults;
+  if (defaults && !el("local-starters").children.length) {
+    addLocal({count: defaults.agents});
+    el("schedule").value = "parallel";
+    el("slots").value = defaults.local_slots;
+    el("context-window-tokens").value = defaults.context_window_tokens;
+    el("reason").checked = defaults.reasoning;
+  }
   update(payload);
 }).catch(() => {}).finally(connect);

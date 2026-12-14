@@ -1289,7 +1289,7 @@ async def simulate(store, inference, path, keys):
         await asyncio.sleep(0)
 
 
-def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
+def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b", *, local_defaults=None):
     path = Path(path)
     keys = {}
     build = run_setup.build_info()
@@ -1366,6 +1366,7 @@ def app_for(path, engine="ollama", port=11434, model="qwen3.5:9b"):
         run = storage().load()
         return {
             "state": public_view(run), "model": model, "engine": engine, "providers": HOSTED_MODELS,
+            **({"local_defaults": local_defaults} if local_defaults else {}),
             "events": storage().events(run["id"], last=True, limit=100) if run else [],
         }
 
