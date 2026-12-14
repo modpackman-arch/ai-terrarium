@@ -7,6 +7,17 @@ CONTACT_REASONS = {
 }
 
 REASONS = {
+    "offer_trade": "You have material and a contact on this tile.",
+    "propose_agreement": "You have a contact.",
+    "accept_proposal": "You have a proposal you can respond to.",
+    "end_agreement": "You are a party to an agreement.",
+    "deposit": "You carry material that can be shared here.",
+    "withdraw": "You have space and can access a store here.",
+    "read_entry": "There is a library entry on this tile.",
+    "gather": "There is material here and you have space to carry it.",
+    "drop": "You are carrying material.",
+    "build": "You have the materials for a structure and this tile is free.",
+    "dismantle": "You are at a structure you built.",
     "answer_mark": "You can see a mark on this tile.",
     "say_nearby": "Someone is within speaking range.",
     "reply_message": "You received a message you can reply to.",
@@ -25,6 +36,10 @@ REASONS = {
     "run_tool": "There is a saved tool you can use in the workspace.",
     "run_tool_on_file": "There is a saved tool and a file it can read in the workspace.",
     "read_tool_result": "Your latest tool result has more than one page.",
+    "save_tool_result": "You have a successful tool result.",
+    "read_data": "You have access to saved JSON.",
+    "run_tool_on_data": "A tool and a stored input are available.",
+    "read_tool_docs": "There are usage notes for a tool revision.",
     "read_file": "There is a file you can read in the workspace.",
     "append_file": "There is a file you can add to in the workspace.",
     "read_revision": "A file revision is available to you.",
@@ -61,7 +76,9 @@ def unlocked(person, options):
         # A run saved before these notices already exposed its current abilities.
         return {}
     contact_reason = CONTACT_REASONS.get(person.get("first_contact_via"), "You have a known contact.")
-    if person.get("workspace_shared_by"):
+    if person.get("workspace_inherited"):
+        workspace_reason = "You inherited access to the shared workspace."
+    elif person.get("workspace_shared_by"):
         workspace_reason = "A contact shared the workspace with you."
     elif "inspect" in options:
         workspace_reason = "You discovered the workspace by inspecting a tile."

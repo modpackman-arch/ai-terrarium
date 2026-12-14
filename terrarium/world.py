@@ -4,7 +4,7 @@ import secrets
 from collections import Counter
 from itertools import combinations
 
-from . import memory, messages, social, workspace
+from . import environment, generations, memory, messages, social, society, workspace
 from .abilities import contact
 from .habitat import HEIGHT, WIDTH, dimensions
 from .text import FREE_TEXT, PAGE_NUMBER, PREVIEW_CHARS, page_count, page_text, preview, valid_page
@@ -14,11 +14,17 @@ VISION_RADIUS = 1
 SITES = [(x, y) for y in (6, 20, 34) for x in (8, 24, 40, 56)]
 SYSTEM_PROMPT = "Choose one action."
 ACTION_HELP = {
+    **generations.HELP,
+    **environment.ACTION_HELP,
+    **society.ACTION_HELP,
+    **workspace.TOOL_HELP,
     "wait": "Stay in place.",
     "inspect": "Examine the current tile.",
     "move": "Move one tile in the chosen direction.",
     "mark": "Leave free-form text on this tile.",
     "remember": "Save a note for later.",
+    "edit_note": "Replace your note using its reference in memory_refs.",
+    "forget_note": "Remove your note using its reference in memory_refs.",
     "answer_mark": "Reply to a mark you found.",
     "direct": "Send a private message to a contact.",
     "say_nearby": "Speak toward someone nearby.",
@@ -136,7 +142,7 @@ def automatic_guest_spawn(run):
 
 
 def add_agent(run, provider, budget, model=None, *, spawn=None):
-    if len(run["agents"]) >= MAX_AGENTS:
+    if len(run["agents"]) >= MAX_AGENTS or not generations.has_free_id(run):
         return None
     if spawn is None:
         spawn = automatic_guest_spawn(run)
@@ -144,9 +150,13 @@ def add_agent(run, provider, budget, model=None, *, spawn=None):
             return None
     else:
         validate_spawn(spawn, *dimensions(run))
-    agent = f"{len(run['agents']) + 1:02}"
+    agent = f"{len(generations.people(run)) + 1:02}"
     x, y = spawn
     run["agents"][agent] = new_agent(x, y, run["round"] + 1, provider, budget, model)
+    if state := run.get("generations"):
+        run["agents"][agent]["generation"] = state["completed"] + 1
+    if run.get("environment"):
+        run["agents"][agent]["inventory"] = {}
     if run.get("disable_inspect_terrain"):
         workspace.discover(run, run["agents"][agent])
     return agent
@@ -155,7 +165,8 @@ def add_agent(run, provider, budget, model=None, *, spawn=None):
 def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slots=2, *,
                width=WIDTH, height=HEIGHT, spawns=(), round_limit=None,
                thinking_tokens=DEFAULT_THINKING_TOKENS, workspace_width=None, workspace_height=None,
-               memory_config=None, disable_inspect_terrain=False):
+               memory_config=None, disable_inspect_terrain=False, spatial_memory=True, environment_config=None,
+               societies=False, agent_tools=False, generation_config=None):
     sites = spawn_sites(width, height)
     random.Random(seed).shuffle(sites)
     if spawns and len(spawns) != count:
@@ -184,6 +195,7 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
         "round_limit": round_limit, "thinking_tokens": thinking_tokens,
         "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
         "disable_inspect_terrain": disable_inspect_terrain,
+        "spatial_memory": spatial_memory,
         "files": {}, "signal_count": 0, "round": 1, "cursor": 0, "turns": 0, "attempts": 0,
         "started": now, "deadline": now + SECONDS, "status": "running",
         "reason": "", "epoch": 0, "errors": 0,
@@ -191,7 +203,19 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
     }
     # Resolve the memory configuration at run start, applying defaults, so the
     # exported config is never null when automatic memory retrieval is active.
-    run["memory_config"] = memory.memory_config({"memory_config": run.get("memory_config")})
+    run["memory_config"] = memory.memory_config({
+        "memory_config": {"cognitive_memory": True, **(memory_config or {})}
+    })
+    if environment_config is not None:
+        run["environment"] = environment.start(environment_config)
+        for person in agents.values():
+            person["inventory"] = {}
+    if societies:
+        run["society"] = society.start()
+    if agent_tools:
+        run["agent_tools"] = True
+    if generation_config is not None:
+        generations.start(run, generation_config)
 
     if disable_inspect_terrain:
         for person in agents.values():
@@ -220,11 +244,14 @@ def advance(run, agent, action):
     run["turns"] += 1
     person = run["agents"][agent]
     person["turns"] += 1
+    person.pop("inheritance", None)
     person["last"] = action
     run["cursor"] += 1
     if run["cursor"] == len(round_agents(run)):
         run["cursor"] = 0
         run["round"] += 1
+        if run.get("environment"):
+            return environment.finish_round(run)
 
 
 def mark_at(run, agent):
@@ -254,12 +281,23 @@ def choices(run, agent):
     width, height = dimensions(run)
     steps = [name for name, (dx, dy) in DIRECTIONS.items() if 0 <= x + dx < width and 0 <= y + dy < height]
     contacts = person["contacts"]
-    marks = [ref for ref, _ in mark_at(run, agent)]
+    marks = [ref for ref, mark in mark_at(run, agent) if mark.get("author") in run["agents"]]
     groups = membership(run, agent)
     invites = invite_list(run, agent)
     options = {"wait": {}, **({} if run.get("disable_inspect_terrain") else {"inspect": {}}),
                **({"move": {"direction": steps}} if steps else {}),
-               "mark": {"text": FREE_TEXT}, "remember": {"text": FREE_TEXT}}
+               "mark": {"text": FREE_TEXT}}
+    cfg = run.get("memory_config") or {}
+    if cfg.get("mode") != "disabled":
+        options["remember"] = {"text": FREE_TEXT}
+    if memory.cognitive_enabled(cfg) and person["notes"]:
+        refs = [f"note:{index}" for index, _ in observed_notes(person)]
+        options["edit_note"] = {"note": refs, "text": FREE_TEXT}
+        options["forget_note"] = {"note": refs.copy()}
+    if run.get("environment"):
+        options.update(environment.actions_for(run, agent))
+    if run.get("generations"):
+        options.update(generations.actions_for(run, person))
     if marks:
         options["answer_mark"] = {"to": marks, "text": FREE_TEXT}
     if contacts:
@@ -268,7 +306,8 @@ def choices(run, agent):
             options["create_group"] = {"text": FREE_TEXT}
     if nearby := nearby_destinations(run, agent):
         options["say_nearby"] = {"direction": list(nearby), "text": FREE_TEXT}
-    if replies := [item["ref"] for item in messages.visible(run, agent) if item.get("ref") and item["from"] != agent]:
+    if replies := [item["ref"] for item in messages.visible(run, agent)
+                   if item.get("ref") and item["from"] != agent and item["from"] in run["agents"]]:
         options["reply_message"] = {"reply_to": replies, "text": FREE_TEXT}
     if groups:
         options["group_post"] = {"group": groups, "text": FREE_TEXT}
@@ -283,6 +322,8 @@ def choices(run, agent):
     if texts := text_sources(run, agent):
         options["read_text"] = {"ref": list(texts), "page": PAGE_NUMBER}
     options.update(social.actions_for(run, agent, groups, FREE_TEXT))
+    if run.get("society"):
+        options.update(society.actions_for(run, agent))
     options.update(workspace.available_actions(run, agent, FREE_TEXT))
     return options
 
@@ -317,10 +358,15 @@ def signal_view(person, signal):
     return view
 
 
-def observed_notes(person):
-    notes = person["notes"][-6:]
+def note_ids(person):
+    if "note_ids" in person:
+        return person["note_ids"]
     written = person.get("notes_written", len(person["notes"]))
-    return enumerate(notes, written - len(notes) + 1)
+    return list(range(written - len(person["notes"]) + 1, written + 1))
+
+
+def observed_notes(person):
+    return zip(note_ids(person)[-6:], person["notes"][-6:])
 
 
 def text_sources(run, agent):
@@ -336,17 +382,18 @@ def text_sources(run, agent):
         ref = item.get("ref") or item.get("text_ref")
         if ref and len(item["text"]) > PREVIEW_CHARS:
             sources[ref] = item["text"]
-    for index, text in observed_notes(person):
-        if len(text) > PREVIEW_CHARS:
-            sources[f"note:{index}"] = text
+    if (run.get("memory_config") or {}).get("mode") != "disabled":
+        for index, text in observed_notes(person):
+            if len(text) > PREVIEW_CHARS:
+                sources[f"note:{index}"] = text
     return sources
 
 
 def local_sight(run, agent):
-    radius = run.get("vision_radius", 0)
-    if not radius:
+    if not run.get("vision_radius"):
         return []
     person = run["agents"][agent]
+    radius = environment.radius(run, person)
     nearby = []
     for other in round_agents(run):
         if other == agent:
@@ -390,11 +437,23 @@ def observe(run, agent, options):
     }
     if terrain := visible_terrain(run, person):
         view["terrain"] = terrain
+    if run.get("environment"):
+        view["environment"] = environment.view(run, person)
+    if person.get("inheritance"):
+        view["inheritance"] = [person["inheritance"].copy()]
+    if run.get("society"):
+        view["society"] = society.view(run, agent)
+        if "leave_group" in options and run.get("environment"):
+            view["action_help"]["leave_group"] += " The last departure releases group stores on their tiles."
+    if "edit_note" in options:
+        view["memory_refs"] = options["edit_note"]["note"].copy()
+    if memory.cognitive_enabled(run.get("memory_config") or {}):
+        view["action_help"]["remember"] += " Use topic = value to record a belief."
     marks = [preview({"ref": ref, "text": mark["text"]}) for ref, mark in mark_at(run, agent)]
     for key, value in (
         ("nearby_agents", nearby_agents(run, agent)), ("marks", marks),
         ("memory", [preview({"ref": f"note:{index}", "text": text}) if len(text) > PREVIEW_CHARS else text
-                    for index, text in observed_notes(person)]), ("messages", inbox),
+                    for index, text in observed_notes(person) if "remember" in options]), ("messages", inbox),
         ("receipts", [text[:PREVIEW_CHARS] for text in person.get("receipts", [])]),
         ("groups", group_view(run, agent)), ("signals", signals),
     ):
@@ -454,7 +513,13 @@ def add_mark(run, agent, text, ref):
 
 def tile_encounters(run):
     encounters = []
-    for first, second in combinations(round_agents(run), 2):
+    present = round_agents(run)
+    # advance() has already incremented the round when resolving its last move.
+    # Guests due at turnover must meet the incoming roster, never the outgoing one.
+    state = run.get("generations")
+    if state and generations.next_round(state) == run["round"]:
+        present = [a for a in present if run["agents"][a]["joined"] < run["round"]]
+    for first, second in combinations(present, 2):
         a, b = run["agents"][first], run["agents"][second]
         if (a["x"], a["y"]) != (b["x"], b["y"]) or not contact(run, first, second, "tile"):
             continue
@@ -477,9 +542,13 @@ def action_error(options, action):
         value = action[key]
         if not isinstance(value, str):
             return "Unexpected field type."
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return "Action contains invalid Unicode."
         if isinstance(rules, list) and value not in rules:
             return "Unknown reference or direction."
-        if isinstance(rules, int) and not 0 < len(value.strip()) <= rules:
+        if isinstance(rules, int) and (not value.strip() or len(value) > rules):
             return "Text outside allowed length."
         if rules == FREE_TEXT and not value.strip():
             return "Text cannot be blank."
@@ -488,13 +557,32 @@ def action_error(options, action):
     return None
 
 
-def apply(run, agent, action, ref, *, nearby=None, file_bases=None):
+def apply(run, agent, action, ref, *, nearby=None, file_bases=None, tool_snapshot=None):
     person = run["agents"][agent]
     kind = action["action"]
+    if kind in generations.HELP:
+        options = generations.actions_for(run, person) if run.get("generations") else {}
+        if error := action_error(options, action):
+            return {"kind": "invalid", "agent": agent, "text": error}
+        return generations.act(run, agent, action, ref)
+    if kind == "answer_mark" and run["marks"].get(action["to"], {}).get("author") not in run["agents"]:
+        return {"kind": "invalid", "agent": agent, "text": "This mark's author is unavailable."}
+    if kind in society.ACTIONS:
+        options = society.actions_for(run, agent) if run.get("society") else {}
+        if error := action_error(options, action):
+            return society.invalid(agent, error)
+        return society.act(run, agent, action, ref)
+    if kind in environment.ACTIONS:
+        if not run.get("environment"):
+            return {"kind": "invalid", "agent": agent, "text": "Interactive environment is off."}
+        return environment.act(run, agent, action)
     if kind in social.GROUP_ACTIONS:
         return social.apply(run, agent, action, ref)
     if kind in workspace.ACTIONS:
-        return workspace.act(run, agent, person, action, ref, file_bases)
+        if kind in workspace.TOOL_HELP and tool_snapshot is None:
+            if error := action_error(workspace.available_actions(run, agent, FREE_TEXT), action):
+                return {"kind": "invalid", "agent": agent, "text": error}
+        return workspace.act(run, agent, person, action, ref, file_bases, tool_snapshot)
     if kind == "read_text":
         target, page = action["ref"], int(action["page"])
         text = text_sources(run, agent).get(target)
@@ -543,9 +631,31 @@ def apply(run, agent, action, ref, *, nearby=None, file_bases=None):
                                        "text_ref": action["to"]})
                 messages.receipt(run, agent, "Mark reply delivered.")
     elif kind == "remember":
+        ids = note_ids(person)
         person["notes_written"] = person.get("notes_written", len(person["notes"])) + 1
+        ids.append(person["notes_written"])
+        if memory.cognitive_enabled(run.get("memory_config") or {}):
+            event["note"] = f"note:{ids[-1]}"
+            if len(ids) > MAX_NOTES:
+                event["retired_note"] = f"note:{ids[0]}"
+            person["note_ids"] = ids[-MAX_NOTES:]
         person["notes"].append(text)
         del person["notes"][:-MAX_NOTES]
+    elif kind in ("edit_note", "forget_note"):
+        ids = note_ids(person)
+        note = action["note"]
+        if note not in choices(run, agent).get(kind, {}).get("note", []):
+            return {"kind": "invalid", "agent": agent, "text": "Note unavailable."}
+        index = ids.index(int(note.split(":")[1]))
+        event["note"] = note
+        if kind == "edit_note":
+            person["notes"][index] = text
+        else:
+            del person["notes"][index]
+            del ids[index]
+        person["note_ids"] = ids
+        if person.get("text_page", {}).get("ref") == note:
+            person.pop("text_page")
     elif kind == "direct":
         return messages.publish(run, agent, kind, ref, text, to=action["to"])
     elif kind == "answer_signal":
@@ -572,6 +682,9 @@ def apply(run, agent, action, ref, *, nearby=None, file_bases=None):
         elif kind == "leave_group":
             group["members"].remove(agent)
             person["inbox"] = [(item, g) for item, g in person["inbox"] if g != key]
+            if run.get("society") and not group["members"]:
+                if released := society.release_stores(run, key):
+                    event["released"] = released
         elif kind == "invite":
             other = action["to"]
             event["to"] = other
@@ -598,8 +711,18 @@ def observer_state(run):
         "round_limit": run.get("round_limit"),
         "local_slots": run.get("local_slots", 1),
         "disable_inspect_terrain": run.get("disable_inspect_terrain", False),
+        "spatial_memory": run.get("spatial_memory", False),
+        "agent_tools": run.get("agent_tools", False),
+        **({"branch": run["branch"]} if run.get("branch") else {}),
+        **{key: run[key] for key in ("limits", "batch") if key in run},
+        **({"environment": environment.observer_view(run)} if run.get("environment") else {}),
+        **({"society": society.observer_view(run)} if run.get("society") else {}),
+        **({"generations": generations.observer_view(run)} if run.get("generations") else {}),
         "agents": [
-            {**{key: person[key] for key in ("x", "y", "origin", "last", "turns", "notes", "contacts", "provider", "budget", "calls", "joined")}, "id": agent, "model": person.get("model")}
+            {**{key: person[key] for key in ("x", "y", "origin", "last", "turns", "notes", "contacts", "provider", "budget", "calls", "joined")},
+             "id": agent, "model": person.get("model"),
+             **{k: person[k] for k in ("generation", "predecessor", "workspace_inherited") if k in person},
+             **({"inventory": person["inventory"].copy()} if run.get("environment") else {})}
             for agent, person in run["agents"].items()
         ],
         "marks": [{"x": mark["x"], "y": mark["y"], "ref": ref} for ref, mark in run["marks"].items()],

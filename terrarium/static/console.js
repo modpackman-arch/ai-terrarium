@@ -1,14 +1,20 @@
 const el = id => document.getElementById(id);
 const canvas = el("map");
 const background = document.createElement("canvas");
+const liveMap = new PerspectiveView(el("live-perspective"), el("trails"));
+const archiveMap = new PerspectiveView(el("saved-perspective"));
 const palette = ["#9ef2d1", "#f1cd91", "#9dcff9", "#e0aef4", "#f9989b", "#d1e993", "#ffa989", "#aeb5fb", "#9de8ee", "#faafd8", "#eddfba", "#78deaf"];
 const workActions = ["propose_work", "volunteer", "request_review", "review_work", "offer_handoff", "accept_handoff", "decline_handoff", "finish_work"];
 const workspaceActions = new Set(["read_file", "write_file", "append_file", "share_workspace", "read_revision", "list_revisions",
   "comment_revision", "merge_draft", "workspace_conflict", "watch_file", "unwatch_file",
-  "make_tool", "run_tool", "run_tool_on_file", "read_tool_result", ...workActions]);
+  ...toolActivity, ...workActions]);
 const socialActions = new Set(["meet", "share_group", "invite_group", "accept_group", "bridge_post", "post_public"]);
 const communication = new Set(["signal", "answer_signal", "mark", "answer_mark", "direct", "say_nearby", "create_group", "group_post", "invite", "join_group", "leave_group"]);
 const actionNames = {
+  leave_legacy: "Left a message", clear_legacy: "Withdrew a message",
+  ...toolActions,
+  ...societyActions,
+  gather: "Gathered", drop: "Dropped", build: "Built", dismantle: "Dismantled",
   share_group: "Shared a group", invite_group: "Invited another group", accept_group: "Linked two groups",
   bridge_post: "Linked group message", post_public: "Public forum post",
   read_file: "Read a file", write_file: "Saved a file", append_file: "Appended to a file",
@@ -21,7 +27,8 @@ const actionNames = {
   offer_handoff: "Offered a handoff", accept_handoff: "Accepted a handoff", decline_handoff: "Declined a handoff",
   move: "Exploring", mark: "Left a mark", answer_mark: "Replied to a mark", direct: "Private message",
   model_response: "Model response",
-  remember: "Saved a memory", answer_signal: "Signal reply", inspect: "Inspected a tile", wait: "Waiting",
+  remember: "Saved a memory", edit_note: "Revised a note", forget_note: "Removed a note",
+  answer_signal: "Signal reply", inspect: "Inspected a tile", wait: "Waiting",
   reasoning_attempt: "Thinking pass", group_post: "Group message", create_group: "Created a group", invite: "Invited to a group",
   join_group: "Joined a group", leave_group: "Left a group", offline: "Offline", invalid: "Invalid action"
 };
@@ -34,8 +41,8 @@ let events = [];
 let cursor = 0;
 let feedNeedsRefresh = false;
 let selected = null;
+const worldMap = new MapViewport(canvas, draw, selectWorldTile);
 let trails = {};
-let terrainKey = "";
 let reconnect = null;
 let agentList = "";
 let rosterKey = "";
@@ -75,16 +82,16 @@ function node(tag, text, className) {
   return element;
 }
 
-function valueAt(x, y) {
-  const phase = (state.seed % 1024) / 111;
+function valueAt(x, y, seed) {
+  const phase = (seed % 1024) / 111;
   return Math.sin(x / 8 + y / 13 + phase) + Math.cos(y / 7 - x / 16 + phase)
     + .42 * Math.sin((x + y) / 3 + phase) + .17 * Math.cos((2 * x - y) / 2 + phase);
 }
 
-function paintTerrain(w, h) {
+function paintTerrain(w, h, state, background) {
   const key = [state.seed, state.width, state.height, w, h].join("/");
-  if (key === terrainKey) return;
-  terrainKey = key;
+  if (key === background.dataset.terrain) return;
+  background.dataset.terrain = key;
   background.width = w;
   background.height = h;
   const ctx = background.getContext("2d");
@@ -93,7 +100,7 @@ function paintTerrain(w, h) {
 
   for (let y = 0; y < state.height; y++) {
     for (let x = 0; x < state.width; x++) {
-      const v = valueAt(x, y);
+      const v = valueAt(x, y, state.seed);
       const hash = Math.abs(Math.sin(x * 17.124 + y * 73.31) * 18637.31) % 1;
       const rgb = v < -1.05 ? [43, 81, 88] : v < .25 ? [99, 127, 91] : v < 1.27 ? [59, 88, 67] : [133, 119, 73];
       const grain = (hash - .5) * 10 + Math.abs(v) * 3;
@@ -107,11 +114,11 @@ function paintTerrain(w, h) {
       ctx.strokeStyle = "#a7c5aa0d";
       ctx.strokeRect(cx, cy, dx, dy);
       if (x === 0 || y === 0) continue;
-      if (Math.floor(v * 4) !== Math.floor(valueAt(x - 1, y) * 4)) {
+      if (Math.floor(v * 4) !== Math.floor(valueAt(x - 1, y, state.seed) * 4)) {
         ctx.fillStyle = "#cde5be19";
         ctx.fillRect(cx, cy, Math.max(1, dx * .065), dy);
       }
-      if (Math.floor(v * 4) !== Math.floor(valueAt(x, y - 1) * 4)) {
+      if (Math.floor(v * 4) !== Math.floor(valueAt(x, y - 1, state.seed) * 4)) {
         ctx.fillStyle = "#cde5be19";
         ctx.fillRect(cx, cy, dx, Math.max(1, dy * .065));
       }
@@ -128,7 +135,7 @@ function paintTerrain(w, h) {
   }
 }
 
-function drawAgentLabels(ctx, markers, w, h, scale) {
+function drawAgentLabels(ctx, markers, w, h, scale, selected) {
   const labels = [];
   ctx.font = "600 " + (11 * scale) + "px monospace";
   ctx.textBaseline = "middle";
@@ -161,6 +168,11 @@ function drawAgentLabels(ctx, markers, w, h, scale) {
 }
 
 function draw() {
+  if (!worldMap.data) return;
+  drawWorld(canvas, background, state, worldMap, selected, el("trails").checked ? trails : null);
+}
+
+function drawWorld(canvas, background, state, view, selected = null, trails = null) {
   const dpr = Math.min(devicePixelRatio, 2);
   const w = Math.round(canvas.clientWidth * dpr);
   const h = Math.round(canvas.clientHeight * dpr);
@@ -170,9 +182,22 @@ function draw() {
     canvas.height = h;
   }
   const ctx = canvas.getContext("2d");
-  paintTerrain(w, h);
-  ctx.drawImage(background, 0, 0);
-  const dx = w / state.width, dy = h / state.height;
+  // Only the visible canvas and a small terrain cache need backing pixels,
+  // even at 16× on a high-density display.
+  paintTerrain(Math.max(w, state.width * 4), Math.max(h, state.height * 4), state, background);
+  const {left, top, zoom, tile: worldTile} = view;
+  const offsetX = left * w * zoom, offsetY = top * h * zoom;
+  ctx.save();
+  ctx.translate(-offsetX, -offsetY);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(background, 0, 0, w * zoom, h * zoom);
+  const dx = w * zoom / state.width, dy = h * zoom / state.height;
+  if (state.environment) {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    paintEnvironment(ctx, state, dx / dpr, dy / dpr, view);
+    ctx.restore();
+  }
   if (state.workspace) {
     const {x, y, radius} = state.workspace;
     const {left, top, width, height} = state.workspace.bounds ||
@@ -185,7 +210,7 @@ function draw() {
     ctx.strokeRect(left * dx, top * dy, width * dx, height * dy);
     ctx.setLineDash([]);
   }
-  if (el("trails").checked) {
+  if (trails) {
     for (const [id, path] of Object.entries(trails)) {
       ctx.globalAlpha = id === selected ? .88 : .42;
       ctx.beginPath();
@@ -204,17 +229,43 @@ function draw() {
     ctx.fillRect(-2.5 * dpr, -2.5 * dpr, 5 * dpr, 5 * dpr);
     ctx.restore();
   }
-  const markers = state.agents.map(agent => ({id: agent.id, x: (agent.x + .5) * dx, y: (agent.y + .5) * dy}));
-  for (const {id, x, y} of markers) {
+  view.overlay(ctx, dx, dy, dpr);
+  const markers = state.agents.map(agent => ({
+    id: agent.id, x: (agent.x + .5) * dx, y: (agent.y + .5) * dy,
+    structure: state.environment?.tiles[agent.x + "," + agent.y]?.structure,
+  }));
+  for (const {id, x, y, structure} of markers) {
     const radius = (id === selected ? 7 : 5) * dpr;
     ctx.beginPath(); ctx.arc(x, y, radius + 3 * dpr, 0, Math.PI * 2);
     ctx.fillStyle = "#092421cc"; ctx.fill();
     ctx.lineWidth = (id === selected ? 2 : 1) * dpr;
     ctx.strokeStyle = color(id); ctx.stroke();
-    ctx.beginPath(); ctx.arc(x, y, radius - 2 * dpr, 0, Math.PI * 2);
-    ctx.fillStyle = color(id); ctx.fill();
+    if (structure) {
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      drawStructure(ctx, x / dpr, y / dpr, 10, structure);
+      ctx.restore();
+    } else {
+      ctx.beginPath(); ctx.arc(x, y, radius - 2 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = color(id); ctx.fill();
+    }
   }
-  drawAgentLabels(ctx, markers, w, h, dpr);
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  drawAgentLabels(ctx, markers.map(a => ({...a, x: a.x - offsetX, y: a.y - offsetY})), w, h, dpr, selected);
+  ctx.restore();
+  if (state.society) {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    drawSites(ctx, state.society, dx / dpr, dy / dpr);
+    ctx.restore();
+  }
+  if (worldTile) {
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 2 * dpr;
+    ctx.strokeRect(worldTile[0] * dx, worldTile[1] * dy, dx, dy);
+  }
+  ctx.restore();
 }
 
 function selectAgent(id) {
@@ -222,6 +273,31 @@ function selectAgent(id) {
   renderRoster();
   renderFeed();
   draw();
+}
+
+function showPerspective() {
+  const picker = el("map-perspective");
+  const agents = historyIds();
+  const roster = agents.join(",") + "/" + (state.generations?.current ?? 0);
+  if (picker.dataset.roster !== roster) {
+    const before = picker.value;
+    picker.dataset.roster = roster;
+    picker.replaceChildren(new Option("World overview", ""),
+      ...agents.map(id => new Option("Agent " + id + (state.generations?.departed[id] ? " · Departed" : ""), id)));
+    picker.value = agents.includes(before) ? before : "";
+  }
+  picker.disabled = !agents.length;
+  if (el("habitat").classList.contains("panel-off")) return;
+  const id = picker.value;
+  el("world-map").hidden = Boolean(id);
+  el("live-perspective").hidden = !id;
+  if (!id) worldMap.sync(state, cursor);
+  showEnvironment(state, worldMap.tile, !id);
+  showSociety(state.society, worldMap.tile, !id);
+  el("map-info").textContent = id ? "Agent perspective · Other panels show the full run" :
+    state.width + " × " + state.height + " cells · Seed " + state.seed;
+  if (id) liveMap.show(state.id, id, state.turns + "/" + state.attempts);
+  else if (liveMap.agent) liveMap.reset();
 }
 
 function renderRoster() {
@@ -238,7 +314,7 @@ function renderRoster() {
     row.setAttribute("aria-pressed", String(a.id === selected));
     const dot = node("i", undefined, "dot");
     dot.style.setProperty("--dot", color(a.id));
-    const name = node("strong", "Agent " + a.id);
+    const name = node("strong", "Agent " + a.id + (a.generation ? " · G" + a.generation : ""));
     const current = a.joined > state.round ? "Next round" : a.provider && !a.connected ? "Offline" : actionNames[a.last] || a.last;
     row.append(dot, name, node("span", current));
     row.onclick = () => selectAgent(a.id);
@@ -258,9 +334,21 @@ function renderRoster() {
     node("p", agent.notes.length ? "Latest memory · " + agent.notes.at(-1) : "No saved memory")
   ];
   if (agent.model) elementsDetail.push(node("p", agent.model));
+  if (agent.generation) elementsDetail.push(node("p", "Generation " + agent.generation + " · Joined in round " + agent.joined
+    + (agent.predecessor ? " · Predecessor @" + agent.predecessor : "")
+    + (agent.workspace_inherited ? " · Inherited workspace access" : "")));
+  if (agent.inventory) elementsDetail.push(node("p", inventoryText(agent.inventory, state.environment.config.capacity)));
+  const perspective = node("button", "View agent perspective", "button small subtle");
+  perspective.type = "button";
+  perspective.onclick = () => {
+    el("map-perspective").value = agent.id;
+    showPerspective();
+    focusHabitat();
+  };
+  elementsDetail.push(perspective);
   if (agent.provider) {
-    elementsDetail.push(node("p", agent.calls + " / " + agent.budget + " API calls"));
-    if (!agent.connected && agent.calls < agent.budget && ["running", "paused"].includes(state.status)) {
+    elementsDetail.push(node("p", agent.calls + (agent.budget ? " / " + agent.budget : "") + " API calls"));
+    if (!agent.connected && (!agent.budget || agent.calls < agent.budget) && ["running", "paused"].includes(state.status)) {
       const button = node("button", "Reconnect", "button small secondary");
       button.onclick = () => guestDialog(agent);
       elementsDetail.push(button);
@@ -295,6 +383,7 @@ function renderWorkspace() {
   const key = JSON.stringify([workspace, selectedFile]);
   if (workspaceKey === key) return;
   workspaceKey = key;
+  showToolData(workspace);
   const files = workspace?.files || [];
   const list = el("workspace-files");
   const file = files.find(item => item.name === selectedFile) || files[0];
@@ -340,6 +429,7 @@ function renderRevision() {
   const revision = fileHistory?.revisions.find(item => item.ref === el("file-revisions").value);
   if (!revision) return;
   el("file-text").textContent = revision.text;
+  showToolRevision(revision);
   el("file-author").textContent = "Edited by Agent " + revision.writer;
   renderComments("file-comments", revision.comments || []);
   const picker = el("file-compare");
@@ -390,7 +480,7 @@ async function renderRevisionDiff() {
 
 async function renderFileHistory(file) {
   const id = state.id;
-  const key = JSON.stringify([id, file.name, file.revision, file.revisions, file.drafts, file.comments]);
+  const key = JSON.stringify([id, file.name, file.revision, file.revisions, file.drafts, file.comments, file.docs]);
   if (key === versionKey) {
     renderRevision();
     return;
@@ -403,6 +493,7 @@ async function renderFileHistory(file) {
   versionKey = key;
   picker.disabled = true;
   el("file-text").textContent = file.text;
+  showToolRevision(null);
   el("file-comments").hidden = true;
   try {
     const history = await api("/api/runs/" + id + "/workspace-history?" + new URLSearchParams({file: file.name}));
@@ -429,7 +520,8 @@ async function loadSignalThreads() {
     const {threads} = await api("/api/runs/" + id + "/signal-threads");
     if (request !== signalRequest || id !== state.id) return;
     picker.replaceChildren(new Option("New signal", ""), ...threads.map(thread =>
-      new Option("Agent " + thread.agent + " · " + thread.label, thread.agent + "/" + thread.ref)));
+      new Option("Agent " + thread.agent + (state.generations?.departed[thread.agent] ? " · Departed" : "")
+        + " · " + thread.label, thread.agent + "/" + thread.ref)));
     if ([...picker.options].some(option => option.value === before)) picker.value = before;
     picker.hidden = el("signal-thread-label").hidden = !threads.length;
     renderSignalThread();
@@ -440,7 +532,8 @@ async function loadSignalThreads() {
 
 function renderSignalAddressing() {
   const [recipient, thread] = el("signal-thread").value.split("/");
-  const open = ["running", "paused"].includes(state.status);
+  const departed = state.generations?.departed[recipient];
+  const open = !departed && ["running", "paused"].includes(state.status);
   const selectRecipients = !thread && el("signal-audience").value === "selected";
   el("signal-audience-config").hidden = Boolean(thread);
   el("signal-audience").disabled = Boolean(thread) || !open;
@@ -448,11 +541,12 @@ function renderSignalAddressing() {
   el("recipient").disabled = el("recipient-picker").disabled = !selectRecipients || !open;
   el("recipient").required = selectRecipients && open;
   el("signal-followup-target").hidden = !thread;
-  el("signal-followup-target").textContent = thread ? "Replying to @" + recipient : "";
+  el("signal-followup-target").textContent = departed ? "Agent " + recipient + " has left · Read only"
+    : thread ? "Replying to @" + recipient : "";
   el("message").disabled = !open;
   el("signal-round").disabled = !open;
   el("signal-round").min = Math.max(2, state.round + 1);
-  el("signal-round").max = state.round_limit ?? 2400;
+  el("signal-round").max = state.round_limit ?? state.limits?.turns ?? 2400;
   el("send").disabled = !open || signalPending;
   el("send").textContent = el("signal-round").value ? "Schedule signal" : thread ? "Send follow-up" : "Send signal";
 }
@@ -493,7 +587,7 @@ async function renderMemory() {
   const id = state.id;
   el("memory").hidden = !id;
   if (!id) return;
-  const key = JSON.stringify([id, state.turns, state.attempts, selectedMemoryAgent]);
+  const key = JSON.stringify([id, state.turns, state.attempts, state.generations?.current, selectedMemoryAgent]);
   if (key === memoryKey) return;
   memoryKey = key;
   const request = ++memoryRequest;
@@ -501,7 +595,8 @@ async function renderMemory() {
     const data = await api("/api/runs/" + id + "/memory");
     if (request !== memoryRequest || id !== state.id) return;
     const {agents: agentStats, config} = data;
-    const agentIds = Object.keys(agentStats).sort();
+    const agentIds = historyIds();
+    const cognitive = config.cognitive_memory && config.auto_create && ["full", "semantic"].includes(config.mode);
     // Memory config
     const configDiv = el("memory-config");
     const modeLabel = {
@@ -516,13 +611,23 @@ async function renderMemory() {
       node("dt", "Retrieval count"), node("dd", config.retrieval_count + " memories"),
       node("dt", "Retrieval budget"), node("dd", config.retrieval_token_budget + " tokens"),
       node("dt", "Consolidation"), node("dd", config.consolidation_frequency + " rounds"),
+      node("dt", "Cognitive memory"), node("dd", cognitive ? "On" : "Off"),
+      ...(cognitive ? [
+        node("dt", "Reflection"), node("dd", config.reflection_interval ? "Every " + config.reflection_interval + " rounds" : "Off"),
+        node("dt", "Recall half-life"), node("dd", config.decay_half_life ? config.decay_half_life + " rounds" : "Off"),
+      ] : []),
     );
     // Agent picker
     const picker = el("memory-agent-picker");
     picker.hidden = false;
     picker.replaceChildren(...agentIds.map(agentId => {
-      const stats = agentStats[agentId];
+      const stats = agentStats[agentId] || {};
       const entry = node("article");
+      entry.tabIndex = 0;
+      entry.setAttribute("role", "button");
+      entry.onkeydown = event => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); entry.click(); }
+      };
       entry.dataset.agent = agentId;
       if (selectedMemoryAgent === agentId) entry.classList.add("selected");
       entry.onclick = () => {
@@ -534,29 +639,44 @@ async function renderMemory() {
       const totalTokens = stats.total_tokens || 0;
       const totalRet = stats.total_retrievals || 0;
       entry.append(
-        node("strong", "Agent " + agentId),
-        node("p", "Total memories · " + stats.total_memories + " · Tokens · " + totalTokens + " · Retrievals · " + totalRet),
-        node("small", "By type · " + Object.entries(stats.by_type || {}).map(([t, c]) => t + ": " + c).join(", ")),
+        node("strong", "Agent " + agentId + (state.generations?.departed[agentId] ? " · Departed" : "")),
+        node("p", "Stored memories · " + (stats.total_memories || 0) + " · Tokens · " + totalTokens + " · Retrievals · " + totalRet),
+        node("small", Object.entries(stats.by_type || {}).map(([t, c]) => t + ": " + c).join(", ")),
       );
       return entry;
     }));
     if (!agentIds.length) picker.append(node("p", "No memories yet.", "memory-empty"));
     // Selected agent detail
     const detail = el("memory-agent-detail");
-    if (!selectedMemoryAgent || !agentStats[selectedMemoryAgent]) {
+    if (!selectedMemoryAgent || !agentIds.includes(selectedMemoryAgent)) {
       detail.hidden = true;
       return;
     }
     try {
       const agentData = await api("/api/runs/" + id + "/memory/" + selectedMemoryAgent);
       if (request !== memoryRequest || id !== state.id) return;
-      const {memories, stats} = agentData;
+      const {memories, stats, cognition} = agentData;
+      const evidence = [];
+      if (cognition) {
+        const button = node("button", "Review cognitive memory", "button small secondary");
+        button.type = "button";
+        button.onclick = () => {
+          el("map-perspective").value = selectedMemoryAgent;
+          showPerspective();
+          liveMap.find(".cognitive-history").open = true;
+          focusHabitat();
+        };
+        const contested = cognition.beliefs.filter(b => b.status === "contested").length;
+        evidence.push(node("p", cognition.beliefs.length + " topics · " + contested + " contested · " +
+          cognition.relationships.length + " relationships"), button);
+      }
       const byProvenance = Object.entries(stats.by_provenance || {}).map(([p, c]) => p + ": " + c).join(", ");
       const earliest = stats.earliest_round;
       const latest = stats.latest_round;
       detail.hidden = false;
       detail.replaceChildren(
         node("strong", "Agent " + selectedMemoryAgent + " · Memory detail"),
+        ...evidence,
         node("p", "Total · " + stats.total_memories + " · Tokens · " + stats.total_tokens + " · Retrievals · " + stats.total_retrievals),
         node("p", "Provenance · " + byProvenance),
         node("p", "Rounds · " + (earliest !== null ? earliest + " → " + latest : "none")),
@@ -653,7 +773,14 @@ async function renderSignalThread() {
 }
 
 function describe(item) {
+  if (generationActions.has(item.kind)) return describeGeneration(item);
+  if (item.data_key) return "Agent " + item.agent + " · " + actionNames[item.kind] +
+    (item.file ? " · " + item.file : "") + " · " + item.data_key;
+  if (societyActions[item.kind]) return describeSociety(item);
+  if (item.released) return "Agent " + item.agent + " · Left group · " + item.released + " units released";
+  if (environmentActions.has(item.kind)) return describeEnvironment(item);
   if (item.kind === "signal") {
+    if (item.recipients?.length === 0) return "Scheduled signal · No remaining recipients";
     if (item.scope === "selected") return "Selected signal → " + item.recipients.map(id => "@" + id).join(", ");
     return item.scope === "private" ? "Private signal → Agent " + item.recipients[0] : "Broadcast signal";
   }
@@ -680,9 +807,13 @@ function renderFeed() {
     if (item.kind === "observation") return false;
     if (mode === "reasoning") return Boolean(item.reasoning);
     if (mode === "abilities") return item.kind === "ability_unlocked";
+    if (mode === "generations") return generationActions.has(item.kind);
+    if (mode === "tools") return toolActivity.has(item.kind) || toolActivity.has(item.requested) || item.file?.endsWith(".tool");
+    if (mode === "society") return societyActions[item.kind] || societyActions[item.requested] || item.released;
+    if (mode === "environment") return environmentActions.has(item.kind) || environmentActions.has(item.requested);
     if (item.kind === "model_response") return false;
     if (mode === "comms") return communication.has(item.kind) || socialActions.has(item.kind);
-    if (mode === "social") return socialActions.has(item.kind) || Boolean(item.board_change);
+    if (mode === "social") return socialActions.has(item.kind) || societyActions[item.kind] || Boolean(item.board_change);
     if (mode === "workspace") return item.workspace_found || workspaceActions.has(item.kind) || Boolean(item.file);
     if (mode === "agent") return selected && (item.agent === selected || item.to === selected || item.recipients?.includes(selected));
     return true;
@@ -694,6 +825,12 @@ function renderFeed() {
     heading.append(node("strong", describe(item)), node("time", clock.format(item.time * 1000)));
     record.append(heading);
     if (item.text || item.direction) record.append(node("p", item.text || "Moved " + item.direction + "."));
+    if (item.evaluator) {
+      const verify = node("button", "Check execution", "button small subtle");
+      verify.type = "button";
+      verify.onclick = () => showToolRuns(state.id, item.seq);
+      record.append(verify);
+    }
     if (item.kind === "ability_unlocked") {
       record.classList.add("ability-unlock");
       const list = node("dl", undefined, "unlocked-abilities");
@@ -779,7 +916,11 @@ async function renderChannel() {
 
 function update(payload) {
   const runChanged = state.id !== payload.state.id;
+  const statusChanged = state.status !== payload.state.status;
   if (runChanged) {
+    el("map-perspective").value = "";
+    worldMap.reset();
+    el("society-category").selectedIndex = 0;
     events = [];
     cursor = 0;
     el("feed").scrollTop = 0;
@@ -802,6 +943,11 @@ function update(payload) {
     trails = {};
   }
   state = payload.state;
+  if (state.generations) {
+    for (const id of Object.keys(state.generations.departed)) delete trails[id];
+    if (state.generations.departed[selected]) selected = null;
+  }
+  if (statusChanged && el("replay-dialog").open) el("replay-dialog").dispatchEvent(new Event("run-status"));
   const newEvents = (payload.events || []).filter(item => item.seq > cursor);
   if (newEvents.length) {
     cursor = newEvents.at(-1).seq;
@@ -820,9 +966,10 @@ function update(payload) {
   el("map-status").textContent = tags[state.status];
   el("map-status").dataset.state = state.status;
   canvas.parentElement.style.setProperty("--map-ratio", state.width / state.height);
-  el("map-info").textContent = state.width + " × " + state.height + " cells · Seed " + state.seed;
   const labels = {demo: "Scripted demo", api: "Hosted APIs only", model: "Local models", mixed: "Local + hosted APIs"};
   el("run-name").textContent = state.id ? "Run " + String(state.id).padStart(3, "0") + " · " + labels[state.mode] : "No active run";
+  if (state.branch) el("run-name").textContent += " · From run " + state.branch.run_id + " at turn " + state.branch.turns;
+  if (state.batch) el("run-name").textContent += " · Batch " + state.batch.id + " · " + state.batch.position + "/" + state.batch.total;
   el("agent-count").textContent = state.agents.length;
   el("round-count").textContent = state.round_limit
     ? Math.min(state.round, state.round_limit) + " / " + state.round_limit
@@ -832,7 +979,7 @@ function update(payload) {
   el("notice").hidden = !state.reason;
   el("notice").textContent = state.reason;
   el("new-run").disabled = open;
-  el("new-guest").disabled = !open || state.mode === "demo" || state.agents.length >= 12;
+  el("new-guest").disabled = !open || state.mode === "demo" || state.agents.length >= 12 || state.generations?.has_free_id === false;
   const localNames = [...new Set(state.agents.filter(a => !a.provider && a.model).map(a => a.model))];
   el("engine").textContent = state.mode === "api" ? "Hosted APIs" : state.mode === "demo" ? "Scripted agents"
     : localNames.length > 1 ? localNames.length + " local models" : localNames[0] || localModel;
@@ -844,6 +991,7 @@ function update(payload) {
   el("play-pause").textContent = state.status === "paused" ? "Resume" : "Pause";
   el("end").hidden = !open;
   el("run-logs").hidden = !state.id;
+  el("search-live").disabled = el("replay-live").disabled = !state.id;
   const arrived = state.agents.filter(agent => agent.entered !== false);
   const list = arrived.map(a => a.id).join(",");
   if (agentList !== list) {
@@ -851,28 +999,41 @@ function update(payload) {
     el("recipient-picker").replaceChildren(new Option("Add @", ""),
       ...arrived.map(agent => new Option("@" + agent.id, agent.id)));
   }
-  renderRoster();
-  renderDiscoveries();
-  renderWorkspace();
-  renderSignalAddressing();
-  renderScheduledSignals();
-  renderMemory();
   el("copy-run").disabled = !el("saved-runs").value || open || copyingSetup;
-  const newSignal = newEvents.some(item => item.kind === "signal");
-  if (state.signals && (newSignal || el("signal-thread").hidden)) loadSignalThreads();
-  else if (el("signal-thread").value && newEvents.some(item => item.kind === "answer_signal" ||
-    (item.kind === "observation" && item.view.signals?.length))) renderSignalThread();
-  if (channelChoices() || newEvents.some(item => ["group_post", "bridge_post", "post_public"].includes(item.kind))) renderChannel();
-  if (runChanged || newEvents.some(event => event.kind !== "observation") || !events.length) {
+  refreshPanels(newEvents, runChanged);
+}
+
+function refreshPanels(newEvents, refresh) {
+  const visible = id => !el(id).classList.contains("panel-off");
+  // Keep the perspective picker current for links from the roster and memory.
+  showPerspective();
+  if (visible("habitat")) draw();
+  if (visible("agents")) {
+    renderRoster();
+    renderGenerations();
+    renderDiscoveries();
+  }
+  if (visible("workspace")) renderWorkspace();
+  if (visible("memory")) renderMemory();
+  if (visible("signals")) {
+    renderSignalAddressing();
+    renderScheduledSignals();
+    const changed = newEvents.some(item => item.kind === "signal" || item.kind === "departure");
+    if (state.signals && (refresh || changed || el("signal-thread").hidden)) loadSignalThreads();
+    else if (el("signal-thread").value && newEvents.some(item => item.kind === "answer_signal" ||
+      (item.kind === "observation" && item.view.signals?.length))) renderSignalThread();
+  }
+  if (visible("chats") && (channelChoices() || refresh ||
+    newEvents.some(item => ["group_post", "bridge_post", "post_public"].includes(item.kind)))) renderChannel();
+  if (visible("activity") && (refresh || newEvents.some(event => event.kind !== "observation") || !events.length)) {
     feedNeedsRefresh = true;
     refreshFeedAtTop();
   }
-  draw();
 }
 
-async function api(path, data) {
-  const response = await fetch(path, data === undefined ? {} : {
-    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data),
+async function api(path, data, signal) {
+  const response = await fetch(path, data === undefined ? {signal} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data), signal,
   });
   const value = await response.json();
   if (!response.ok) throw new Error(value.detail || "Request failed.");
@@ -1028,7 +1189,18 @@ function localProfiles() {
   }));
 }
 
+function setCognitiveOptions() {
+  const checkbox = el("cognitive-memory");
+  checkbox.disabled = !["full", "semantic"].includes(el("memory-mode").value);
+  const off = checkbox.disabled || !checkbox.checked;
+  el("cognitive-options").hidden = off;
+  el("reflection-interval").disabled = el("decay-half-life").disabled = off;
+}
+el("memory-mode").onchange = el("cognitive-memory").onchange = setCognitiveOptions;
+el("interactive-environment").onchange = setEnvironmentOptions;
+
 function setRunMode() {
+  setCognitiveOptions();
   const mode = el("mode").value;
   const hasLocal = mode === "model" || mode === "mixed";
   const hasHosted = mode === "api" || mode === "mixed";
@@ -1050,6 +1222,8 @@ function setRunMode() {
   for (const field of el("starters").querySelectorAll("input,select,textarea")) field.disabled = !hasHosted;
   el("add-starter").disabled = el("starters").children.length >= 12;
   refreshStartingSpawns();
+  configureGenerations();
+  previewLimits();
 }
 
 function hostedProfiles() {
@@ -1091,6 +1265,7 @@ function guestDialog(agent = null) {
 }
 
 el("new-run").onclick = () => {
+  batchMode(false);
   el("run-error").textContent = "";
   el("copied-setup").hidden = true;
   setRunMode();
@@ -1098,9 +1273,14 @@ el("new-run").onclick = () => {
 };
 el("saved-runs").onchange = () => {
   const id = el("saved-runs").value;
+  showSavedUsage(id);
   el("export").hidden = !id;
   if (id) el("export").href = "/api/runs/" + id + "/export";
   el("load-analysis").disabled = !id;
+  el("review-perspectives").disabled = !id;
+  el("review-tools").disabled = !id;
+  el("review-replay").disabled = !id;
+  el("search-saved").disabled = !id;
   el("copy-run").disabled = !id || ["running", "paused"].includes(state.status) || copyingSetup;
   analysisRequest += 1;
   el("run-analysis").replaceChildren();
@@ -1124,7 +1304,7 @@ el("run-logs").onclick = async () => {
     const {runs} = await api("/api/runs");
     const modes = {demo: "Demo", api: "Hosted APIs", model: "Local models", mixed: "Local + hosted APIs"};
     picker.replaceChildren(...runs.map(run => new Option(
-      "Run " + run.id + " · " + modes[run.mode] + " · " + run.turns + " turns · " + run.status, run.id,
+      "Run " + run.id + (run.parent ? " ← " + run.parent : "") + " · " + modes[run.mode] + " · " + run.turns + " turns · " + run.status, run.id,
     )));
     picker.disabled = !runs.length;
     compare.replaceChildren(new Option("No comparison", ""), ...runs.map(run => new Option("Run " + run.id, run.id)));
@@ -1135,6 +1315,22 @@ el("run-logs").onclick = async () => {
     status.textContent = error.message;
   }
 };
+el("review-tools").onclick = () => showToolRuns(el("saved-runs").value);
+el("inspect-tools").onclick = () => showToolRuns(state.id);
+el("review-perspectives").onclick = async () => {
+  const run = el("saved-runs").value;
+  try {
+    const {agents} = await api("/api/runs/" + run + "/perspectives");
+    if (!el("logs-dialog").open || el("saved-runs").value !== run || el("perspective-dialog").open) return;
+    const picker = el("review-agent");
+    picker.replaceChildren(...agents.map(id => new Option("Agent " + id, id)));
+    el("review-heading").textContent = "Run " + run + " · Agent perspectives";
+    picker.onchange = () => archiveMap.show(run, picker.value, "archive");
+    el("perspective-dialog").showModal();
+    picker.onchange();
+  } catch (error) { el("logs-status").textContent = error.message; }
+};
+el("perspective-dialog").onclose = () => archiveMap.reset();
 el("copy-run").onclick = async () => {
   const id = el("saved-runs").value;
   if (copyingSetup || !id || ["running", "paused"].includes(state.status)) return;
@@ -1153,14 +1349,24 @@ el("copy-run").onclick = async () => {
     el("map-height").value = setup.height;
     el("workspace-width").value = setup.workspace_width ?? "";
     el("workspace-height").value = setup.workspace_height ?? "";
+    copyEnvironment(setup.environment_config);
+    copyGenerations(setup.generation_config);
+    el("societies").checked = Boolean(setup.societies);
+    el("agent-tools").checked = Boolean(setup.agent_tools);
     el("initial").value = Math.min(setup.agents, Number(el("initial").max));
     el("schedule").value = setup.parallel ? "parallel" : "serial";
     el("slots").value = setup.local_slots;
     el("reason").checked = setup.reasoning;
     el("disable-inspect-terrain").checked = setup.disable_inspect_terrain ?? false;
+    el("spatial-memory").checked = setup.spatial_memory ?? false;
     el("round-limit").value = setup.round_limit ?? "";
+    batchMode(false);
+    copyLimits(setup.limits);
     el("thinking-tokens").value = setup.thinking_tokens ?? 256;
     el("memory-mode").value = setup.memory_config?.mode ?? "full";
+    el("cognitive-memory").checked = setup.memory_config?.cognitive_memory ?? false;
+    el("reflection-interval").value = setup.memory_config?.reflection_interval ?? 0;
+    el("decay-half-life").value = setup.memory_config?.decay_half_life ?? 0;
     el("memory-retrieval").value = setup.memory_config?.retrieval_count ?? 6;
     el("context-window-tokens").value = setup.memory_config?.context_window_tokens ?? 4096;
     el("working-memory-tokens").value =
@@ -1211,8 +1417,8 @@ function describeEvidence(title, items, describe) {
 el("load-analysis").onclick = async () => {
   const request = ++analysisRequest;
   const panel = el("run-analysis");
-  panel.replaceChildren(node("p", "Loading analysis…"));
   const ids = [...new Set([el("saved-runs").value, el("compare-run").value].filter(Boolean))];
+  openAnalysis(ids);
   try {
     const metrics = await Promise.all(ids.map(id => api("/api/runs/" + id + "/analysis")));
     if (request !== analysisRequest) return;
@@ -1257,8 +1463,9 @@ el("load-analysis").onclick = async () => {
       );
       return card;
     }));
+    renderAnalysis(ids, metrics);
   } catch (error) {
-    if (request === analysisRequest) panel.replaceChildren(node("p", error.message, "error"));
+    if (request === analysisRequest) el("analysis-guide").textContent = error.message;
   }
 };
 el("add-starter").onclick = () => { addStarter(); setRunMode(); };
@@ -1294,9 +1501,10 @@ el("schedule").onchange = setRunMode;
 el("reason").onchange = setRunMode;
 el("run-form").addEventListener("input", event => {
   if (event.target.matches(starterCount + ", #initial, #map-width, #map-height")) refreshStartingSpawns();
+  configureGenerations();
 });
 el("run-form").addEventListener("invalid", event => {
-  const settings = event.target.closest("[data-start-spawns]");
+  const settings = event.target.closest("[data-start-spawns], #run-limits");
   if (settings) settings.open = true;
 }, true);
 el("channel-picker").onchange = renderChannel;
@@ -1307,7 +1515,11 @@ el("new-guest").onclick = () => guestDialog();
 el("guest-dialog").addEventListener("close", () => { el("key").value = ""; });
 for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => el(button.dataset.close).close();
 el("play-pause").onclick = () => control(state.status === "paused" ? "resume" : "pause");
-el("end").onclick = () => { if (window.confirm("End this run? Its activity log will still be available to export.")) control("end"); };
+el("end").onclick = () => {
+  const message = state.batch ? "End this run and let the queue continue? To stop the whole batch, use Queue."
+    : "End this run? Its activity log will still be available to export.";
+  if (window.confirm(message)) control("end");
+};
 el("filter").onchange = renderFeed;
 el("feed").addEventListener("scroll", refreshFeedAtTop, {passive: true});
 el("file-revisions").onchange = renderRevision;
@@ -1326,20 +1538,27 @@ el("recipient-picker").onchange = () => {
   el("recipient").value = tokens.join(" ");
   picker.value = "";
 };
-el("trails").onchange = draw;
+el("map-perspective").onchange = () => { showPerspective(); draw(); };
+el("trails").onchange = () => { draw(); liveMap.draw(); };
 el("message").oninput = () => { el("counter").textContent = el("message").value.length + " characters"; };
 el("run-form").onsubmit = async event => {
   event.preventDefault();
   const button = event.submitter;
   button.disabled = true;
   try {
-    const next = await api("/api/runs", {
+    const setup = {
       mode: el("mode").value, seed: Number(el("seed").value),
+      limits: readLimits(),
        width: Number(el("map-width").value), height: Number(el("map-height").value),
        workspace_width: el("workspace-width").valueAsNumber || null,
        workspace_height: el("workspace-height").valueAsNumber || null,
       agents: Number(el("initial").value), reasoning: el("reason").checked,
       disable_inspect_terrain: el("disable-inspect-terrain").checked,
+      spatial_memory: el("spatial-memory").checked,
+      environment_config: environmentConfig(),
+      generation_config: generationConfig(),
+      societies: el("societies").checked,
+      agent_tools: el("agent-tools").checked,
       round_limit: el("round-limit").value ? el("round-limit").valueAsNumber : null,
       thinking_tokens: el("thinking-tokens").valueAsNumber || 256,
       parallel: el("schedule").value === "parallel", local_slots: Number(el("slots").value),
@@ -1348,15 +1567,22 @@ el("run-form").onsubmit = async event => {
       spawns: startingSpawnRows().map(readSpawn),
       memory_config: {
         mode: el("memory-mode").value,
+        cognitive_memory: el("cognitive-memory").checked,
+        reflection_interval: el("reflection-interval").valueAsNumber || 0,
+        decay_half_life: el("decay-half-life").valueAsNumber || 0,
         retrieval_count: Number(el("memory-retrieval").value) || 0,
         context_window_tokens: el("context-window-tokens").valueAsNumber || 4096,
         working_token_budget: el("working-memory-tokens").valueAsNumber || 0,
         retrieval_token_budget: el("retrieved-memory-tokens").valueAsNumber || 0,
         embedding_backend: el("memory-embedding-backend").value,
       },
-    });
-    update({state: next});
+    };
+    const queued = el("queue-batch").checked;
+    if (queued) {
+      await api("/api/batches", {setup, count: el("batch-count").valueAsNumber, seed_step: el("seed-step").valueAsNumber});
+    } else update({state: await api("/api/runs", setup)});
     el("run-dialog").close();
+    if (queued) openQueue();
   } catch (error) { el("run-error").textContent = error.message; }
   finally { button.disabled = false; }
 };
@@ -1409,13 +1635,18 @@ el("signal").onsubmit = async event => {
     renderSignalAddressing();
   }
 };
-canvas.onpointerdown = event => {
-  const rect = canvas.getBoundingClientRect();
-  const px = (event.clientX - rect.left) / rect.width * state.width;
-  const py = (event.clientY - rect.top) / rect.height * state.height;
-  const nearest = state.agents.map(a => [Math.hypot(a.x + .5 - px, a.y + .5 - py), a.id]).sort((a, b) => a[0] - b[0])[0];
-  if (nearest && nearest[0] < 1.7) selectAgent(nearest[1]);
-};
+el("society-category").onchange = () => showSociety(state.society, worldMap.tile, true);
+function selectWorldTile(tile, pointer) {
+  showEnvironment(state, tile, true);
+  if (state.society) {
+    el("society-category").value = tile ? "tile" : "all";
+    showSociety(state.society, tile, true);
+  }
+  if (pointer && tile) {
+    const agent = state.agents.find(a => a.x === tile[0] && a.y === tile[1]);
+    if (agent) selectAgent(agent.id);
+  }
+}
 new ResizeObserver(draw).observe(canvas);
 api("/api/state").then(payload => {
   localModel = payload.model;

@@ -3,8 +3,37 @@ from importlib.metadata import PackageNotFoundError, version
 from itertools import groupby
 from pathlib import Path
 
+from .generations import people
 from .habitat import dimensions
-from .world import DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, SYSTEM_PROMPT
+from .world import DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, SYSTEM_PROMPT, create_run
+
+
+def instantiate(config, seed, now):
+    """Create a fresh world from a credential-free, validated template."""
+    options = config["options"]
+    run = create_run(seed, config["count"], config["mode"], now, **{
+        **options, "spawns": [tuple(s) if s else None for s in options["spawns"]]
+    })
+    run["limits"] = config["limits"]
+    run["deadline"] = now + 60 * run["limits"]["minutes"]
+    for agent, profile in config["profiles"].items():
+        run["agents"][agent].update(profile)
+    return run
+
+
+def started(run, engine, build):
+    modes = {"demo": "Demo", "model": "Model", "mixed": "Mixed", "api": "API-only"}
+    agents = run["agents"]
+    setup = capture(run, engine, build)
+    return {
+        "kind": "started", "time": run["started"], "text": modes[run["mode"]] + " run started.",
+        **{k: run[k] for k in ("seed", "width", "height", "vision_radius", "reasoning", "parallel", "local_slots")},
+        "agents": len(agents), "engine": setup["engine"], "setup": setup,
+        "local_models": [a["model"] for a in agents.values() if not a["provider"] and a.get("model")],
+        "system_prompts": {agent: a["system_prompt"] for agent, a in agents.items() if "system_prompt" in a},
+        "hosted": [{k: a[k] for k in ("provider", "model", "budget")} for a in agents.values() if a["provider"]],
+        **({"batch": run["batch"]} if run.get("batch") else {}),
+    }
 
 
 def build_info():
@@ -27,7 +56,7 @@ def lineup(rows):
 
 
 def capture(run, engine=None, build=None):
-    founders = [person for person in run["agents"].values() if person["joined"] == 1]
+    founders = [person for person in people(run).values() if person["joined"] == 1]
     local = []
     hosted = []
     for person in founders:
@@ -43,8 +72,14 @@ def capture(run, engine=None, build=None):
         "local_slots": run.get("local_slots", 1), "local": lineup(local), "hosted": lineup(hosted),
         "engine": engine if run["mode"] in LOCAL_RUN_MODES else None, "build": build,
         "round_limit": run.get("round_limit"), "thinking_tokens": run.get("thinking_tokens", DEFAULT_THINKING_TOKENS),
+        **({"limits": run["limits"]} if run.get("limits") else {}),
         "workspace_width": run.get("workspace_width"), "workspace_height": run.get("workspace_height"),
         "disable_inspect_terrain": run.get("disable_inspect_terrain", False),
+        "spatial_memory": run.get("spatial_memory", False),
+        "environment_config": run.get("environment", {}).get("config"),
+        **({"generation_config": run["generations"]["config"]} if run.get("generations") else {}),
+        "societies": bool(run.get("society")),
+        "agent_tools": run.get("agent_tools", False),
         "memory_config": run.get("memory_config"),
         **({"spawns": run["spawns"]} if run.get("spawns") else {}),
     }

@@ -7,7 +7,18 @@
   <link rel="icon" type="image/png" href="/static/icon.png">
   <title>Terrarium · Observer console</title>
   <link rel="stylesheet" href="/static/console.css">
+  <link rel="stylesheet" href="/static/observer.css">
+  <script src="/static/environment.js" defer></script>
+  <script src="/static/society.js" defer></script>
+  <script src="/static/generations.js" defer></script>
+  <script src="/static/tools.js" defer></script>
+  <script src="/static/map.js" defer></script>
+  <script src="/static/perspective.js" defer></script>
   <script src="/static/console.js" defer></script>
+  <script src="/static/replay.js" defer></script>
+  <script src="/static/analytics.js" defer></script>
+  <script src="/static/experiments.js" defer></script>
+  <script src="/static/observer.js" defer></script>
 </head>
 <body>
   <header class="shell top">
@@ -17,6 +28,7 @@
     </a>
     <span class="online" id="connection" role="status"><i aria-hidden="true"></i><span>Connecting</span></span>
     <div class="top-actions" role="group" aria-label="Run controls">
+      <button class="button subtle" id="open-queue">Queue</button>
       <button class="button subtle" id="run-logs" hidden>Run logs</button>
       <button class="button secondary" id="play-pause" hidden>Pause</button>
       <button class="button secondary" id="end" hidden>End run</button>
@@ -45,18 +57,40 @@
       <a href="#signals">Signals</a>
       <a href="#workspace">Workspace</a>
       <a href="#memory">Memory</a>
+      <div class="desk-tools">
+        <button class="button small secondary" id="search-live" aria-keyshortcuts="/" disabled>
+          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8" cy="8" r="5.6"/><path d="m12 12 5 5"/></svg>
+          Search <kbd>/</kbd>
+        </button>
+        <button class="button small secondary" id="replay-live" disabled>
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 9a7 7 0 1 1 2 6M3 4v5h5m1-3v4l3 2"/></svg>
+          Replay
+        </button>
+        <button class="button small secondary" id="edit-panels">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14M2 11h10"/></svg>
+          Panels
+        </button>
+      </div>
     </nav>
+    <p id="layout-status" role="status" class="hint"></p>
     <div class="notice" id="notice" role="status" hidden></div>
     <div class="grid">
       <div class="main-stack">
       <section class="panel field" id="habitat" aria-labelledby="habitat-heading" tabindex="-1">
-        <div class="panel-head">
+        <div class="panel-head habitat-head">
           <div><h2 id="habitat-heading">Habitat</h2><p id="map-info">64 × 40 cells</p></div>
-          <label class="toggle"><input type="checkbox" id="trails" checked> Trails</label>
+          <div class="map-controls">
+            <label class="toggle"><input type="checkbox" id="trails" checked> Trails</label>
+            <label class="select-label"><span class="sr">Map perspective</span>
+              <select id="map-perspective" disabled><option value="">World overview</option></select>
+            </label>
+          </div>
         </div>
-        <div class="map-stage">
+        <div id="live-perspective" class="perspective" hidden></div>
+        <div id="world-map">
+          <div class="map-stage">
           <div class="map-wrap">
-            <canvas id="map" aria-label="Habitat map with agent positions. Select an agent from the roster for details."></canvas>
+            <canvas id="map" tabindex="0" aria-label="Habitat map. Arrow keys inspect tiles. Plus and minus zoom. Home fits the map."></canvas>
             <div class="map-tag" id="map-status">Field preview</div>
             <span class="map-axis" aria-hidden="true">N</span>
           </div>
@@ -73,8 +107,41 @@
               <span><i class="mark"></i>Mark</span>
               <span><i class="agent"></i>Agent</span>
               <span><i class="workspace-swatch"></i>Workspace</span>
+              <span id="community-key" hidden><i class="key-community"></i>Community site</span>
             </div>
           </div>
+          </div>
+        </div>
+        <div id="environment-panel" hidden>
+          <div class="environment-heading">
+            <h3>Materials</h3>
+            <span id="environment-clock"></span>
+          </div>
+          <table aria-label="Material totals">
+            <thead><tr><th>Material</th><th>On tiles</th><th>Carried</th><th id="stored-heading" hidden>Stored</th><th>Built</th><th>Regrown</th></tr></thead>
+            <tbody id="environment-totals"></tbody>
+          </table>
+          <div class="map-key">
+            <span><i class="key-timber"></i>Wood</span><span><i class="key-stone"></i>Stone</span>
+            <span><i class="key-lookout"></i>Lookout</span><span><i class="key-cairn"></i>Cairn</span>
+          </div>
+          <p id="environment-tile" aria-live="polite"></p>
+        </div>
+        <div id="society-panel" hidden>
+          <div class="society-heading">
+            <h3>Societies and culture</h3>
+            <select id="society-category" aria-label="Society records">
+              <option value="all">All records</option>
+              <option value="proposals">Pending proposals</option>
+              <option value="agreements">Active agreements</option>
+              <option value="stores">Shared stores</option>
+              <option value="signs">Signs</option>
+              <option value="library">Library</option>
+              <option value="tile">Selected tile</option>
+            </select>
+          </div>
+          <p class="hint" id="society-totals"></p>
+          <div class="society-entries" id="society-records"></div>
         </div>
       </section>
       <section class="panel timeline" id="activity" aria-labelledby="activity-heading" tabindex="-1">
@@ -85,6 +152,10 @@
               <option value="all">All activity</option><option value="comms">Communication</option>
               <option value="reasoning">Reasoning</option><option value="social">Social activity</option><option value="workspace">Workspace</option>
               <option value="abilities">Ability unlocks</option>
+              <option value="environment">Environment</option>
+              <option value="society">Societies and culture</option>
+              <option value="generations">Generations</option>
+              <option value="tools">Agent tools</option>
               <option value="agent">Selected agent</option>
             </select>
           </label>
@@ -102,6 +173,11 @@
       <div class="side-stack">
       <section class="panel roster" id="agents" aria-labelledby="agents-heading" tabindex="-1">
         <div class="panel-head"><div><h2 id="agents-heading">Agents</h2><p id="engine">Local model</p></div><button class="button small secondary" id="new-guest" disabled>Add agent</button></div>
+        <details id="generation-history" hidden>
+          <summary id="generation-label">Generations</summary>
+          <p class="hint" id="generation-schedule"></p>
+          <div id="generation-list" class="compact-list"></div>
+        </details>
         <div id="roster-list" class="roster-list"><p class="empty">Start a model run or demo to see agents here.</p></div>
         <div id="agent-detail" class="agent-detail" hidden></div>
         <details class="board-view" id="agent-discoveries" hidden>
@@ -133,7 +209,7 @@
           <label for="message">Message</label>
           <textarea id="message" rows="3" placeholder="Write a signal…" required disabled></textarea>
           <label for="signal-round">Deliver at round</label>
-          <input id="signal-round" type="number" min="2" max="2400" placeholder="Now" disabled>
+          <input id="signal-round" type="number" min="2" max="1000000" placeholder="Now" disabled>
           <div class="send-line"><span id="counter">0 characters</span><button class="button primary" type="submit" id="send" disabled>Send signal</button></div>
         </form>
         <div id="signal-status" role="status" class="signal-feedback"></div>
@@ -155,6 +231,7 @@
             <select id="file-revisions"></select>
           </div>
           <pre id="file-text"></pre>
+          <div id="tool-revision" hidden></div>
           <div id="file-comments" class="compact-list" hidden></div>
           <details id="revision-compare" class="revision-compare" hidden>
             <summary>Compare revisions</summary>
@@ -163,6 +240,14 @@
             <p id="revision-provenance" class="hint"></p>
             <pre id="file-diff" aria-label="Revision changes"></pre>
             <div id="earlier-comments" class="compact-list" hidden></div>
+          </details>
+        </div>
+        <div id="tool-panel" hidden>
+          <button class="button secondary wide" id="inspect-tools" type="button">Check tool runs</button>
+          <details class="board-view" id="tool-data">
+            <summary>Stored JSON</summary>
+            <p class="hint">Observer view includes private data. Agents see shared slots and their own private slots.</p>
+            <div id="tool-slots" class="compact-list"></div>
           </details>
         </div>
         <details class="board-view" id="work-board" hidden>
@@ -180,19 +265,229 @@
     </div>
   </main>
 
+  <template id="map-tools">
+    <div class="map-tools">
+      <div class="map-bar">
+        <div class="zoom-group" role="group" aria-label="Map zoom">
+          <button type="button" data-out aria-label="Zoom out">−</button>
+          <output data-zoom>1×</output>
+          <button type="button" data-in aria-label="Zoom in">+</button>
+          <button type="button" data-fit aria-label="Fit map">Fit</button>
+        </div>
+        <select data-layer aria-label="Map overlay">
+          <option value="">Terrain</option>
+          <option value="contacts">Contact lines</option>
+          <option value="activity">Activity heatmap</option>
+        </select>
+        <select data-track aria-label="Follow on map"><option value="">Free view</option></select>
+        <details class="map-help">
+          <summary>Map keys</summary>
+          <p>Tap a tile or use the arrow keys to inspect it. Use + and − to zoom, drag to pan, or hold Shift while pressing an arrow key. Home fits the map. Escape clears the selection.</p>
+        </details>
+      </div>
+      <p class="overlay-info" hidden></p>
+      <p class="map-readout" aria-live="polite" hidden></p>
+    </div>
+  </template>
+
+  <dialog id="panels-dialog" aria-labelledby="panels-heading">
+    <form class="dialog-content" id="panels-form">
+      <div class="dialog-head">
+        <h2 id="panels-heading">Arrange panels</h2>
+        <button type="button" class="button close" data-close="panels-dialog" aria-label="Close panels">×</button>
+      </div>
+      <label for="desk-layout">Layout</label>
+      <select id="desk-layout">
+        <option value="split">Two columns</option>
+        <option value="stack">Single column</option>
+        <option value="focus">Map only</option>
+      </select>
+      <p class="hint">Narrow screens place the sidebar below the main column. Use a section link to reopen a hidden panel.</p>
+      <div id="panel-placements"></div>
+      <p id="panel-error" role="status" class="error"></p>
+      <div class="panel-actions">
+        <button type="button" class="button subtle" id="reset-panels">Reset to defaults</button>
+        <button class="button primary">Apply layout</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="search-dialog" aria-labelledby="search-heading">
+    <div class="dialog-content">
+      <div class="dialog-head">
+        <div><h2 id="search-heading">Search events</h2><p id="search-scope"></p></div>
+        <button type="button" class="button close" data-close="search-dialog" aria-label="Close search">×</button>
+      </div>
+      <form id="search-form">
+        <label>Search log<input id="search-text" type="search" maxlength="160" placeholder="Text or #event number" autocomplete="off"></label>
+        <label>Acting agent<select id="search-agent"><option value="">Any agent</option></select></label>
+        <label>Event type<input id="search-kind" list="event-types" placeholder="Any type" maxlength="64" autocomplete="off"></label>
+        <datalist id="event-types"></datalist>
+        <button class="button primary">Search events</button>
+      </form>
+      <div class="search-meta">
+        <p id="search-status" role="status"></p>
+        <button class="button small subtle" id="search-back" disabled>Newer</button>
+        <button class="button small subtle" id="search-next" disabled>Older</button>
+      </div>
+      <div id="search-results" aria-label="Search results" role="region"></div>
+    </div>
+  </dialog>
+
   <dialog id="logs-dialog" aria-labelledby="logs-heading">
     <form class="dialog-content" method="dialog">
       <div class="dialog-head"><h2 id="logs-heading">Run logs</h2><button type="button" class="button close" data-close="logs-dialog" aria-label="Close">×</button></div>
       <label for="saved-runs">Run</label>
       <select id="saved-runs" disabled></select>
       <p id="logs-status" role="status" class="hint"></p>
+      <p id="saved-usage" class="hint"></p>
       <a id="export" class="button primary wide" hidden>Export JSONL</a>
+      <button id="search-saved" class="button secondary wide" type="button" disabled>Search events</button>
+      <button id="review-replay" class="button secondary wide" type="button" disabled>Replay and branch</button>
+      <button id="review-perspectives" class="button secondary wide" type="button" disabled>Review agent perspectives</button>
+      <button id="review-tools" class="button secondary wide" type="button" disabled>Check tool runs</button>
       <button id="copy-run" class="button secondary wide" type="button" disabled>Copy run setup</button>
       <label for="compare-run">Compare with</label>
       <select id="compare-run" disabled><option value="">No comparison</option></select>
       <button id="load-analysis" class="button secondary" type="button" disabled>View analysis</button>
-      <div id="run-analysis" class="analysis-results" aria-live="polite"></div>
     </form>
+  </dialog>
+
+  <dialog id="queue-dialog" aria-labelledby="queue-heading">
+    <div class="dialog-content">
+      <div class="dialog-head">
+        <div><h2 id="queue-heading">Experiment queue</h2><p id="queue-scope"></p></div>
+        <button class="button close" data-close="queue-dialog" aria-label="Close queue">×</button>
+      </div>
+      <section id="current-usage" aria-label="Run usage"></section>
+      <p id="disk-usage" class="hint"></p>
+      <div class="dialog-head">
+        <h3>Batches</h3>
+        <button class="button primary small" id="new-batch">New batch</button>
+      </div>
+      <p class="hint">Runs start in order as soon as the simulator is idle. A paused batch holds its place and delays those behind it.</p>
+      <p role="alert" class="error" id="queue-error"></p>
+      <div id="batch-list"></div>
+    </div>
+  </dialog>
+
+  <dialog id="batch-access" aria-labelledby="access-heading">
+    <form class="dialog-content" id="access-form" autocomplete="off">
+      <div class="dialog-head">
+        <h2 id="access-heading">Reconnect batch</h2>
+        <button type="button" class="button close" data-close="batch-access" aria-label="Close reconnect">×</button>
+      </div>
+      <p class="hint">Keys stay in memory for the remaining runs in this batch. Requests may incur charges.</p>
+      <div id="batch-keys"></div>
+      <p id="access-error" role="alert" class="error"></p>
+      <button class="button primary">Reconnect and resume</button>
+    </form>
+  </dialog>
+
+  <dialog id="analysis-dialog" aria-labelledby="analysis-heading">
+    <div class="dialog-content">
+      <div class="dialog-head">
+        <div><h2 id="analysis-heading">Behavioural analytics</h2><p id="analysis-scope"></p></div>
+        <button type="button" class="button close" data-close="analysis-dialog" aria-label="Close analysis">×</button>
+      </div>
+      <nav id="analysis-topics" aria-label="Analysis topics"></nav>
+      <p id="analysis-guide" class="hint" role="status"></p>
+      <div id="behaviour-results"></div>
+      <div id="run-analysis" class="analysis-results" aria-live="polite"></div>
+    </div>
+  </dialog>
+
+  <dialog id="evidence-dialog" aria-labelledby="evidence-heading">
+    <div class="dialog-content">
+      <div class="dialog-head">
+        <div><h2 id="evidence-heading">Event evidence</h2><p id="evidence-note"></p></div>
+        <button type="button" class="button close" data-close="evidence-dialog" aria-label="Close evidence">×</button>
+      </div>
+      <label for="evidence-example">Recorded example</label>
+      <select id="evidence-example"></select>
+      <div id="evidence-events"></div>
+      <p id="evidence-status" class="hint" role="status"></p>
+      <button class="button secondary small" id="evidence-search">Find in run history</button>
+      <pre id="evidence-record" tabindex="0" aria-label="Recorded JSON"></pre>
+    </div>
+  </dialog>
+
+  <dialog id="replay-dialog" aria-labelledby="replay-heading">
+    <div class="dialog-content">
+      <div class="dialog-head">
+        <div><h2 id="replay-heading">Run replay</h2><p id="replay-origin"></p></div>
+        <button type="button" class="button close" data-close="replay-dialog" aria-label="Close replay">×</button>
+      </div>
+      <p id="replay-message" role="status" class="hint"></p>
+      <div id="replay-controls" hidden>
+        <div class="replay-toolbar">
+          <div class="replay-buttons">
+            <button class="button secondary" id="replay-prev" aria-label="Previous checkpoint">‹</button>
+            <button class="button primary" id="replay-play">Play</button>
+            <button class="button secondary" id="replay-next" aria-label="Next checkpoint">›</button>
+          </div>
+          <select id="replay-speed" aria-label="Playback speed">
+            <option value="1600">0.5×</option><option value="800" selected>1×</option>
+            <option value="400">2×</option><option value="200">4×</option>
+          </select>
+          <label>Compare with <select id="replay-compare"></select></label>
+        </div>
+        <div class="replay-track">
+          <input type="range" min="0" value="0" id="replay-seek" aria-label="Replay checkpoint">
+          <span id="replay-position"></span>
+        </div>
+        <form id="jump-replay">
+          <label>Go to turn <input type="number" min="0" step="1" id="replay-turn" required></label>
+          <button class="button secondary small">Go</button>
+          <span id="replay-target" class="hint" role="status"></span>
+        </form>
+        <div id="replay-panes"></div>
+        <p id="replay-difference" class="hint"></p>
+        <form id="replay-branch">
+          <div><h3 id="branch-heading">Branch from this checkpoint</h3>
+            <p id="branch-hint" class="hint">A new run opens paused. The source stays unchanged.</p>
+          </div>
+          <label>Stop after round<input id="branch-limit" type="number" min="1" max="1000000" placeholder="Optional"></label>
+          <button class="button primary" id="create-branch" type="submit">Create branch</button>
+        </form>
+        <p id="branch-error" role="alert" class="error"></p>
+      </div>
+    </div>
+  </dialog>
+
+  <template id="replay-pane">
+    <section class="replay-pane">
+      <header><h3></h3><span></span></header>
+      <div class="replay-habitat"><canvas></canvas></div>
+      <p class="replay-summary"></p>
+      <div class="replay-actions"></div>
+      <details><summary>Checkpoint details</summary><pre></pre></details>
+    </section>
+  </template>
+
+  <dialog id="tool-dialog" aria-labelledby="tool-heading">
+    <div class="dialog-content">
+      <div class="dialog-head">
+        <h2 id="tool-heading">Check tool runs</h2>
+        <button type="button" class="button close" data-close="tool-dialog" aria-label="Close tool runs">×</button>
+      </div>
+      <p class="hint">Select a recorded execution to run its original input and pinned steps again locally. The simulation stays unchanged.</p>
+      <label for="tool-runs">Execution</label>
+      <select id="tool-runs"></select>
+      <p id="tool-status" role="status"></p>
+      <div id="tool-check" hidden></div>
+    </div>
+  </dialog>
+
+  <dialog id="perspective-dialog" aria-labelledby="review-heading">
+    <div class="panel-head habitat-head">
+      <h2 id="review-heading">Agent perspectives</h2>
+      <div class="map-controls">
+        <select id="review-agent" aria-label="Review agent"></select>
+        <button type="button" class="button close" data-close="perspective-dialog" aria-label="Close perspectives">×</button>
+      </div>
+    </div>
+    <div id="saved-perspective" class="perspective"></div>
   </dialog>
 
   <dialog class="setup-dialog" id="run-dialog" aria-labelledby="run-heading">
@@ -202,6 +497,14 @@
         <p id="copied-setup" class="hint" hidden></p>
         <label for="mode">Run mode</label>
         <select id="mode"><option value="model">Local models</option><option value="mixed">Local + hosted APIs</option><option value="api">Hosted APIs only</option><option value="demo">Scripted demo</option></select>
+        <label class="toggle"><input type="checkbox" id="queue-batch"> Queue as a batch</label>
+        <fieldset id="batch-settings" hidden disabled>
+          <div class="dialog-columns">
+            <label>Runs in batch<input id="batch-count" type="number" min="1" max="100" value="3" required></label>
+            <label>Seed increment<input id="seed-step" type="number" min="0" max="2147483647" value="1" required></label>
+          </div>
+          <p class="hint" id="batch-preview"></p>
+        </fieldset>
         <h3 class="form-heading">Habitat</h3>
         <div class="dialog-columns">
           <div><label for="seed">World seed</label><input type="number" id="seed" min="0" max="2147483647" value="41" required></div>
@@ -215,13 +518,76 @@
           <div><label for="workspace-width">Workspace width</label><input id="workspace-width" type="number" min="1" max="256" placeholder="5 tiles"></div>
           <div><label for="workspace-height">Workspace height</label><input id="workspace-height" type="number" min="1" max="256" placeholder="5 tiles"></div>
         </div>
+        <label class="toggle"><input type="checkbox" id="interactive-environment"> Interactive environment</label>
+        <fieldset id="environment-options" hidden disabled>
+          <legend>Materials and cycles</legend>
+          <div class="dialog-columns">
+            <div><label for="wood-percent">Tiles with wood (%)</label>
+              <input type="number" id="wood-percent" min="0" max="100" value="18" required></div>
+            <div><label for="stone-percent">Tiles with stone (%)</label>
+              <input type="number" id="stone-percent" min="0" max="100" value="12" required></div>
+          </div>
+          <p class="hint">The seed sets the layout. Each tile can have both materials.</p>
+          <div class="dialog-columns">
+            <div><label for="resource-stock">Units per deposit</label>
+              <input type="number" id="resource-stock" min="1" max="99" value="3" required></div>
+            <div><label for="inventory-capacity">Carrying capacity</label>
+              <input type="number" id="inventory-capacity" min="1" max="99" value="6" required></div>
+          </div>
+          <label class="toggle"><input type="checkbox" id="construction" checked> Allow construction</label>
+          <p class="hint">Building requires capacity for at least 2 units. A lookout costs 2 wood and extends sight and speech. A cairn costs 2 stone and marks a location within three tiles.</p>
+          <div class="dialog-columns">
+            <div><label for="regrow-every">Regrow wood every (rounds)</label>
+              <input type="number" id="regrow-every" min="0" max="2400" value="0" required></div>
+            <div><label for="day-length">Day and night length (rounds each)</label>
+              <input type="number" id="day-length" min="0" max="2400" value="0" required></div>
+          </div>
+          <p class="hint">Each growth restores one unit per depleted wood deposit. Night reduces sight and speech range by one. Set either interval to 0 to turn it off.</p>
+        </fieldset>
+        <label class="toggle"><input type="checkbox" id="societies"> Societies and culture</label>
+        <p class="hint">Allow voluntary agreements, local signs and libraries. Enable Interactive environment as well for trades and shared stores.</p>
+        <label class="toggle"><input type="checkbox" id="agent-tools"> Agent tools</label>
+        <p class="hint">Expand workspace expressions with private and shared JSON, revision-pinned chains, usage notes and execution checks. Agents need workspace access.</p>
         <h3 class="form-heading">Scheduling</h3>
         <div class="dialog-columns">
           <div><label for="schedule">Turn scheduling</label><select id="schedule"><option value="parallel">Simultaneous rounds</option><option value="serial">One at a time</option></select></div>
           <div id="slots-field"><label for="slots">Local requests at once</label><input type="number" id="slots" min="1" max="10" value="2" required></div>
         </div>
         <label for="round-limit">Stop after completed rounds (optional)</label>
-        <input type="number" id="round-limit" min="1" max="2400" placeholder="Use standard run limits">
+        <input type="number" id="round-limit" min="1" max="1000000" placeholder="Use standard run limits">
+        <label class="toggle"><input type="checkbox" id="generations"> Generations</label>
+        <fieldset id="generation-options" hidden disabled>
+          <legend>Arrivals and departures</legend>
+          <div class="dialog-columns">
+            <label>Rounds between changes<input id="generation-interval" type="number" min="1" max="1000000" value="10" required></label>
+            <label>Number of changes<input id="generation-cycles" type="number" min="1" max="98" value="1" required></label>
+          </div>
+          <label>Agents replaced each time<input id="generation-count" type="number" min="1" max="12" value="1" required></label>
+          <p class="hint" id="generation-preview" role="status"></p>
+          <p class="hint">The oldest agents leave first. Successors start on their tiles with fresh identities and the same model settings and remaining call allowance.</p>
+          <h3>Inheritance</h3>
+          <label class="toggle"><input type="checkbox" id="inherit-messages"> Allow a message to the successor</label>
+          <label class="toggle"><input type="checkbox" id="inherit-workspace"> Pass on shared workspace access</label>
+          <label class="toggle"><input type="checkbox" id="inherit-inventory"> Pass on carried materials (interactive environment)</label>
+          <p class="hint">Private notes, maps, chats, memberships and private data stay with the original agent. Shared artefacts remain in the world.</p>
+        </fieldset>
+        <details id="run-limits">
+          <summary>Run limits and cost controls</summary>
+          <div class="dialog-columns">
+            <label>Turns<input id="limit-turns" type="number" min="1" max="1000000" value="2400" required></label>
+            <label>Attempts<input id="limit-attempts" type="number" min="1" max="2100000" placeholder="Automatic"></label>
+            <label>Time (minutes)<input id="limit-minutes" type="number" min="1" max="43200" value="480" required></label>
+            <label>Log and replay (MiB)<input id="limit-storage" type="number" min="1" max="16384" value="256" required></label>
+          </div>
+          <p class="hint">The first limit reached ends this run. Automatic attempts allow retries for local reasoning. A completed round takes one turn per agent.</p>
+          <label>Hosted calls per run<input id="limit-calls" type="number" min="1" max="2100000" placeholder="Optional shared cap"></label>
+          <div class="dialog-columns">
+            <label>Estimated cents per call<input id="call-rate" type="number" min="1" max="1000000" placeholder="Optional"></label>
+            <label>Budget per run (cents)<input id="limit-cents" type="number" min="1" max="10000000000" placeholder="Optional"></label>
+          </div>
+          <p class="hint">Use a conservative estimate for all hosted models. Failed requests and retries count. Provider bills may differ. Hosted batches require a call cap or a priced budget.</p>
+        </details>
+        <p class="hint" id="limit-preview"></p>
         <div id="local-setup">
           <p class="hint">Assign up to 10 agents across models available on your local server.</p>
           <div id="local-starters"></div>
@@ -246,6 +612,8 @@
         <label class="toggle"><input type="checkbox" id="reason" checked> Request and record model reasoning when available</label>
         <label class="toggle"><input type="checkbox" id="disable-inspect-terrain"> Disable Inspect and terrain labels</label>
         <p class="hint">Without inspection, marks are revealed automatically when an agent enters their tile.</p>
+        <label class="toggle"><input type="checkbox" id="spatial-memory" checked> Include spatial memory in agent observations</label>
+        <p class="hint">Agents recall places, sightings and unverified reports. Disabled and notes-only modes omit this summary. Observers can always review recorded sightings.</p>
         <div id="thinking-field">
           <label for="thinking-tokens">Local output token limit with thinking</label>
           <input type="number" id="thinking-tokens" min="64" value="256" required>
@@ -295,6 +663,21 @@
             </select>
           </div>
         </div>
+        <label class="toggle"><input type="checkbox" id="cognitive-memory" checked> Cognitive memory</label>
+        <p class="hint">Track relationships and evidence, compare claims and let agents revise notes. Available with Full memory architecture or Semantic retrieval.</p>
+        <div id="cognitive-options">
+          <div class="dialog-columns">
+            <div><label for="reflection-interval">Reflect every (rounds)</label>
+              <input id="reflection-interval" type="number" min="0" value="0" required>
+              <p class="hint">Review changed beliefs locally. No extra model calls.</p>
+            </div>
+            <div><label for="decay-half-life">Recall half-life (rounds)</label>
+              <input id="decay-half-life" type="number" min="0" value="0" required>
+              <p class="hint">Reduce recall scores as evidence ages. Keep the history.</p>
+            </div>
+          </div>
+          <p class="hint">Set either value to 0 to leave that feature off.</p>
+        </div>
       </div>
       <div class="dialog-footer">
         <p id="run-error" role="alert" class="error"></p>
@@ -339,6 +722,79 @@
       </div>
     </form>
   </dialog>
+  <template id="perspective-template">
+    <p class="perspective-status" role="status"></p>
+    <div class="perspective-content" hidden>
+      <div class="perspective-bar">
+        <div class="attempt-controls">
+          <button type="button" class="button subtle small" data-back aria-label="Previous observation">←</button>
+          <select aria-label="Observation attempt" data-attempt></select>
+          <button type="button" class="button subtle small" data-next aria-label="Next observation">→</button>
+        </div>
+        <span class="map-totals"></span>
+      </div>
+      <div class="map-wrap">
+        <canvas tabindex="0" aria-label="Agent map. Select a tile or use the arrow keys to explore. Press Escape to follow the agent."></canvas>
+      </div>
+      <div class="map-key">
+        <span><i class="key-position"></i>Position</span><span><i class="key-visited"></i>Visited</span>
+        <span><i class="key-unknown"></i>Unknown</span>
+        <span><i class="key-sight key-latest"></i>Latest sighting</span>
+        <span><i class="key-sight"></i>Earlier sighting</span>
+        <span><i class="key-mark"></i>Mark</span><span><i class="key-place"></i>Workspace</span>
+        <span><i class="key-report"></i>Reported</span>
+        <span data-material><i class="key-timber"></i>Wood</span><span data-material><i class="key-stone"></i>Stone</span>
+        <span data-material><i class="key-lookout"></i>Lookout</span><span data-material><i class="key-cairn"></i>Cairn</span>
+        <span data-community hidden><i class="key-community"></i>Community site</span>
+      </div>
+      <p class="inventory-line" data-inventory hidden></p>
+      <div class="tile-info">
+        <div><strong data-tile></strong><p data-evidence></p></div>
+        <button type="button" class="button small subtle" data-follow hidden>Follow agent</button>
+      </div>
+      <details class="map-history">
+        <summary>Spatial history</summary>
+        <select aria-label="Spatial history category" data-category>
+          <option value="tiles">Visits</option><option value="marks">Marks</option>
+          <option value="sightings">Last sightings</option><option value="reports">Unverified reports</option>
+          <option value="changes">Observed changes</option>
+          <option value="resources" data-material>Resources</option>
+          <option value="structures" data-material>Structures</option>
+          <option value="community" data-community hidden>Community sites</option>
+        </select>
+        <div class="map-entries"></div>
+      </details>
+      <details class="society-history" hidden>
+        <summary>Societies and culture</summary>
+        <p class="hint" data-society-note></p>
+        <div class="society-entries"></div>
+      </details>
+      <details class="cognitive-history" hidden>
+        <summary>Cognitive memory</summary>
+        <div class="cognitive-controls">
+          <select aria-label="Cognitive memory category" data-cognitive-category>
+            <option value="beliefs">Beliefs and evidence</option>
+            <option value="relationships">Relationships</option>
+            <option value="sent_claims">Sent claims</option>
+            <option value="notes">Note revisions</option>
+            <option value="reflections">Reflections</option>
+          </select>
+          <input type="search" aria-label="Filter memory by topic or reference" placeholder="Topic or reference" data-cognitive-filter>
+        </div>
+        <p class="hint" data-cognitive-summary></p>
+        <div class="cognitive-entries"></div>
+      </details>
+      <details class="model-input">
+        <summary>Decision context</summary>
+        <p class="hint" data-meta></p>
+        <p class="legacy-message" data-legacy hidden></p>
+        <h3>System prompt</h3><pre data-system></pre>
+        <h3>Observation</h3><pre data-view></pre>
+        <details data-wire><summary>Exact user input</summary><pre data-prompt></pre></details>
+        <details data-schema><summary>Output schema</summary><pre data-format></pre></details>
+      </details>
+    </div>
+  </template>
   <template id="local-template">
     <fieldset class="starter">
       <legend>Local model</legend>

@@ -8,9 +8,9 @@ from fastapi.testclient import TestClient
 import terrarium.server as server_mod
 from terrarium.inference import encode
 from terrarium.memory import (
-    MemoryEntry, MemoryStore, _TfidfIndex, ALL_TYPES,
+    MemoryEntry, MemoryStore, _TfidfIndex,
     WORKING, EPISODIC, SEMANTIC, VOLUNTARY,
-    OBSERVATION, ASSUMPTION, CLAIM, SUMMARY,
+    OBSERVATION, CLAIM, SUMMARY,
     estimate_tokens, memory_config, DEFAULT_MEMORY_MODE,
     DEFAULT_TOKEN_BUDGET, DEFAULT_RETRIEVAL_COUNT,
     record_discovery_semantics, create_semantic_memory,
@@ -108,11 +108,13 @@ def test_memory_store_add_and_list(tmp_path):
 
         memories = mstore.list_memories("01")
         assert len(memories) == 2
+        assert {m.id for m in memories} == {e1.id, e2.id}
         assert {m.content for m in memories} == {"Moved east.", "Remember the marsh."}
 
         # Agent 02 should not see agent 01's memories
         memories_02 = mstore.list_memories("02")
         assert len(memories_02) == 1
+        assert memories_02[0].id == e3.id
         assert memories_02[0].content == "Moved west."
 
     finally:
@@ -786,6 +788,7 @@ def test_semantic_memory_creation_and_retrieval(tmp_path):
 
         sem = mstore.list_memories("01", memory_type=SEMANTIC)
         assert all(m.memory_type == SEMANTIC for m in sem)
+        assert {e1.id, e2.id} <= {m.id for m in sem}
         assert len(sem) >= 4
 
         # Semantic retrieval must actually return the relevant belief.
@@ -902,6 +905,8 @@ def test_inject_memories_logs_retrieval_failure(tmp_path, monkeypatch):
 # --- Fix 10: 1000-round regression with concurrent agents -----------------
 
 def test_one_thousand_round_regression_concurrent_agents(tmp_path, monkeypatch):
+    from terrarium.experiments import Limits
+
     monkeypatch.setattr("terrarium.server.select_action", _move_cycle_mock())
     path = tmp_path / "regression.sqlite3"
     store = Storage(path)
@@ -914,12 +919,11 @@ def test_one_thousand_round_regression_concurrent_agents(tmp_path, monkeypatch):
                 "consolidation_frequency": 10,
             },
         )
+        run["limits"] = Limits(turns=4000).resolve(run["mode"], run["reasoning"])
         store.create(run, {"kind": "started"})
         asyncio.run(_simulate_rounds(store, path, 1000))
         run = store.load()
-        # This test exercises a sustained run well beyond the requested
-        # 600-round regression horizon.
-        assert run["round"] >= 600
+        assert (run["turns"], run["round"], run["status"]) == (4000, 1001, "finished")
 
         # The resolved memory config was recorded at start (not null).
         assert run["memory_config"] is not None
@@ -1219,8 +1223,6 @@ def test_dedup_retains_occurrence_boundaries_and_uses_latest_for_recency(tmp_pat
 # --- New requirement 9: inspection memories record actual discoveries ---
 
 def test_inspection_memory_records_discoveries(tmp_path, monkeypatch):
-    captured = {}
-
     async def inspect_action(*args):
         return '{"action":"inspect"}', {}
 
@@ -1354,7 +1356,6 @@ def _run_mode(monkeypatch, tmp_path, mode, actions=("inspect", "move")):
 
 
 def test_all_memory_modes_respected_during_recording(tmp_path, monkeypatch):
-    from terrarium.server import _inject_memories
     import terrarium.server as server_mod
     expected = {
         "disabled": {EPISODIC: 0, SEMANTIC: 0, WORKING: 0, VOLUNTARY: 0},

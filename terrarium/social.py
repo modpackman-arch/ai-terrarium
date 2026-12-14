@@ -27,7 +27,7 @@ def shared_groups(run, agent):
     return {
         key: run["groups"][key]
         for key, sharer in person.get("shared_groups", {}).items()
-        if sharer in run["groups"][key]["members"]
+        if sharer in run["groups"].get(key, {}).get("members", [])
     }
 
 

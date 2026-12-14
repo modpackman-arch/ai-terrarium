@@ -1,20 +1,28 @@
 import json
 import random
-import re
 from difflib import unified_diff
 
 from .habitat import HEIGHT, WIDTH, dimensions
 from .text import PAGE_NUMBER, page_count, page_text
-from . import workboard, workspace_tools
+from . import tool_data, workboard, workspace_tools
 
 SITE_RADIUS = 2
 FILE_LIMIT = 12
-NAME_LIMIT = 24
+NAME_LIMIT = tool_data.NAME_LIMIT
 HISTORY_PAGE_SIZE = 5
+DOC_LIMIT = 4
+DOC_LENGTH = 640
+TOOL_HELP = {
+    **tool_data.HELP,
+    "run_tool_version": "Run an exact tool revision with JSON text, including its pinned steps.",
+    "document_tool": "Add shared usage notes to a specific tool revision.",
+    "read_tool_docs": "Read a page of the notes for a tool revision.",
+}
+TOOL_RUNS = {"run_tool", "run_tool_on_file", "run_tool_on_data", "run_tool_version"}
 ACTIONS = {"read_file", "write_file", "append_file", "share_workspace", "read_revision", "make_tool",
            "run_tool", "run_tool_on_file", "read_tool_result",
-           "list_revisions", "comment_revision", "merge_draft", "watch_file", "unwatch_file"} | workboard.ACTIONS
-FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,23}")
+           "list_revisions", "comment_revision", "merge_draft", "watch_file", "unwatch_file"} | workboard.ACTIONS | TOOL_HELP.keys()
+FILE_NAME = tool_data.NAME
 
 
 def site(seed, width=WIDTH, height=HEIGHT):
@@ -59,7 +67,8 @@ def versions(run):
         records = file.get("versions")
         if records is None:
             records = {"initial:" + name: {"file": name, "text": file["text"], "writer": file["writer"],
-                                            "parent": None, "draft": False}}
+                                            "parent": None, "draft": False,
+                                            **({"tool": True} if file.get("tool") else {})}}
         result.update(records)
     return result
 
@@ -82,12 +91,26 @@ def visible_versions(run, agent):
     return {ref: records[ref] for ref in refs if ref in records}
 
 
-def describe_version(ref, revision):
+def describe_version(ref, revision, enhanced=False):
     view = {"ref": ref, "file": revision["file"], "writer": revision["writer"], "parent": revision["parent"],
             "draft": revision["draft"], **({"merged": True} if revision.get("merged") else {})}
     if comments := revision.get("comments"):
         view["comment"] = {"from": comments[-1]["from"], "text": comments[-1]["text"][:120]}
+    if enhanced and revision.get("tool"):
+        view["tool"] = True
+        if steps := revision.get("steps"):
+            view["steps"] = steps.copy()
+        if docs := revision.get("docs"):
+            view["docs"] = len(docs)
+            view["usage"] = docs[-1]["text"][:96]
     return view
+
+
+def tool_snapshot(run, agent):
+    if run.get("agent_tools") and run["agents"][agent].get("workspace_found"):
+        return {"data": tool_data.snapshot(run, agent),
+                "docs": {ref: len(row["docs"]) for ref, row in versions(run).items() if row.get("docs")}}
+    return None
 
 
 def available_actions(run, agent, text_limit):
@@ -101,8 +124,11 @@ def available_actions(run, agent, text_limit):
         actions["read_tool_result"] = {"page": PAGE_NUMBER}
     if targets := share_targets(run, person):
         actions["share_workspace"] = {"to": targets}
+    tools = sorted(name for name, file in files.items() if file.get("tool"))
+    if run.get("agent_tools"):
+        actions.update(tool_data.options(run, agent, tools))
     if files:
-        if tools := sorted(name for name, file in files.items() if file.get("tool")):
+        if tools:
             actions["run_tool"] = {"name": tools, "text": text_limit}
             actions["run_tool_on_file"] = {"name": tools, "input_file": sorted(files)}
         actions["read_file"] = {"name": sorted(files), "page": PAGE_NUMBER}
@@ -120,6 +146,14 @@ def available_actions(run, agent, text_limit):
             actions["comment_revision"] = {"revision": list(revisions), "text": text_limit}
             if drafts := [ref for ref, version in revisions.items() if version["draft"]]:
                 actions["merge_draft"] = {"revision": drafts, "text": text_limit}
+            if run.get("agent_tools"):
+                executable = {ref: record for ref, record in revisions.items() if record.get("tool")}
+                if executable:
+                    actions["run_tool_version"] = {"revision": list(executable), "text": text_limit}
+                if writable := [ref for ref, row in executable.items() if len(row.get("docs", [])) < DOC_LIMIT]:
+                    actions["document_tool"] = {"revision": writable, "text": DOC_LENGTH}
+                if documented := [ref for ref, row in executable.items() if row.get("docs")]:
+                    actions["read_tool_docs"] = {"revision": documented, "page": PAGE_NUMBER}
     actions.update(workboard.actions_for(run, agent, text_limit))
     return actions
 
@@ -129,15 +163,26 @@ def view_for(run, agent, person):
         return None
     files = run.get("files", {})
     view = {"files": sorted(files), "tool_help": workspace_tools.HELP}
+    enhanced = run.get("agent_tools", False)
+    if enhanced:
+        view["tool_help"] += (' Chain 2-4 steps with pipe("first.tool", "second.tool"). '
+                              'Saving pins the current revisions. JSON is limited to 8192 bytes. '
+                              'Slots use private/name (6 per agent) or shared/name (8 per workspace).')
+        view["data"] = tool_data.index(tool_data.snapshot(run, agent))
+        view["tool_heads"] = {name: ref for name, ref in heads(run).items() if files[name].get("tool")}
+        if result := person.get("tool_result"):
+            view["last_tool_result"] = {k: result[k] for k in ("name", "revision", "ref", "pages")}
     if tools := sorted(name for name, file in files.items() if file.get("tool")):
         view["tools"] = tools
     if shared_by := person.get("workspace_shared_by"):
         view["shared_by"] = shared_by
+    if person.get("workspace_inherited"):
+        view["inherited"] = True
     if result := person.get("workspace_result"):
         view["result"] = result.copy()
     recent = visible_versions(run, agent)
     if recent:
-        view["revisions"] = [describe_version(ref, revision) for ref, revision in recent.items()]
+        view["revisions"] = [describe_version(ref, revision, enhanced) for ref, revision in recent.items()]
     if watching := person.get("watching"):
         view["watching"] = watching
         records = versions(run)
@@ -185,9 +230,13 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
     else:
         error = None
     is_tool = name.endswith(".tool")
+    plan = {}
     if error is None and is_tool:
         try:
-            workspace_tools.compile_expression(content)
+            if run.get("agent_tools"):
+                plan = workspace_tools.plan(name, content, heads(run) if bases is None else bases, records)
+            else:
+                workspace_tools.compile_expression(content, strict=False)
         except ValueError as exc:
             error = str(exc)
     if error:
@@ -200,9 +249,9 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
     history[ref] = {"file": name, "text": content, "writer": agent, "parent": base, "draft": draft,
                     "turn": run["turns"] + 1}
     if is_tool:
-        history[ref]["tool"] = True
+        history[ref].update(tool=True, **plan)
     event = {"kind": "workspace_conflict" if draft else kind, "agent": agent, "file": name,
-             "revision": ref, "parent": base, "text": text}
+             "revision": ref, "parent": base, "text": text, **plan}
     if draft:
         person["workspace_result"] = {"name": name, "revision": ref, "draft": True}
     else:
@@ -218,34 +267,83 @@ def edit(run, agent, person, kind, name, ref, text, bases, draft_ref=None):
     return event
 
 
-def invoke_tool(run, agent, person, action, bases):
-    name = action["name"]
+def invoke_tool(run, agent, person, action, bases, ref, snapshot):
+    kind = action["action"]
     snapshot_heads = heads(run) if bases is None else bases
     records = versions(run)
-    revision = snapshot_heads.get(name)
+    revision = action["revision"] if kind == "run_tool_version" else snapshot_heads.get(action["name"])
     program = records.get(revision)
-    event = {"kind": action["action"], "agent": agent, "file": name, "revision": revision}
+    name = program["file"] if program else action.get("name", "tool")
+    event = {"kind": kind, "agent": agent, "file": name, "revision": revision}
     try:
-        if not program or not program.get("tool"):
+        if not program or not program.get("tool") or name != action.get("name", name):
             raise ValueError("Tool unavailable.")
-        if action["action"] == "run_tool_on_file":
+        if kind == "run_tool_on_file":
             filename = action["input_file"]
             input_revision = snapshot_heads.get(filename)
             record = records.get(input_revision)
-            if not record:
+            if not record or record["file"] != filename:
                 raise ValueError("Input file unavailable.")
             raw = json.dumps(record["text"], ensure_ascii=False)
             event.update(input_file=filename, input_revision=input_revision)
+        elif kind == "run_tool_on_data":
+            key = action["data_key"]
+            record = tool_data.get(snapshot["data"], key, agent)
+            raw = record["text"]
+            event.update(data_key=key, input_revision=record["ref"])
         else:
             raw = action["text"]
-            event["input"] = raw
-        result = json.dumps(workspace_tools.run(program["text"], raw), ensure_ascii=False)
+        if run.get("agent_tools"):
+            result, trace = workspace_tools.execute(records, revision, raw)
+            event.update(ref=ref, input=raw, steps=trace, evaluator=workspace_tools.ENGINE)
+        else:
+            if kind == "run_tool":
+                event["input"] = raw
+            value = workspace_tools.run(program["text"], raw, strict=False)
+            result = json.dumps(value, ensure_ascii=False, allow_nan=False)
+            result.encode("utf-8")
     except ValueError as exc:
         person["workspace_result"] = {"name": name, "error": str(exc)}
-        return {**event, "kind": "invalid", "text": str(exc)}
+        return {**event, "kind": "invalid", "requested": kind, "text": str(exc)}
     person["tool_result"] = {"name": name, "revision": revision, "pages": page_count(result), "text": result}
+    if run.get("agent_tools"):
+        person["tool_result"].update(ref=ref, steps=event["steps"])
     show_tool_result(agent, person, 1)
     return {**event, "text": result}
+
+
+def verify_tool_run(run, event):
+    """Recompute recorded JSON only. No state, inference or live file heads are involved."""
+    if event.get("kind") not in TOOL_RUNS or event.get("evaluator") != workspace_tools.ENGINE:
+        raise ValueError("No compatible execution recorded.")
+    records = versions(run)
+    result, steps = workspace_tools.execute(records, event["revision"], event["input"])
+    return {"matches": result == event["text"] and steps == event["steps"], "text": result, "steps": steps}
+
+
+def documentation(run, agent, person, action, snapshot):
+    target = action["revision"]
+    record = versions(run).get(target)
+    if not record or not record.get("tool"):
+        raise ValueError("Tool revision unavailable.")
+    name = record["file"]
+    event = {"kind": action["action"], "agent": agent, "file": name, "revision": target}
+    notes = record.get("docs", [])
+    if action["action"] == "document_tool":
+        if len(notes) >= DOC_LIMIT:
+            raise ValueError("This revision already has four usage notes.")
+        run["files"][name].setdefault("versions", {target: record})
+        record.setdefault("docs", []).append({"from": agent, "turn": run["turns"] + 1, "text": action["text"]})
+        person["workspace_result"] = {"name": name, "revision": target, "documented": True}
+        return {**event, "text": action["text"]}
+    content = "\n\n".join(f"Agent {note['from']} · Turn {note['turn']}\n{note['text']}"
+                          for note in notes[:snapshot["docs"].get(target, 0)])
+    page = int(action["page"])
+    if not 1 <= page <= page_count(content):
+        raise ValueError("Documentation page unavailable.")
+    person["workspace_result"] = {"name": name, "revision": target, "documentation": True,
+                                  "page": page, "pages": page_count(content), "text": page_text(content, page)}
+    return {**event, "page": page}
 
 
 def show_tool_result(agent, person, page):
@@ -256,13 +354,26 @@ def show_tool_result(agent, person, page):
     return {"kind": "read_tool_result", "agent": agent, "page": page}
 
 
-def act(run, agent, person, action, ref, bases=None):
+def act(run, agent, person, action, ref, bases=None, snapshot=None):
     if not person.get("workspace_found"):
         return {"kind": "invalid", "agent": agent, "text": "Action unavailable."}
 
     kind = action["action"]
-    if kind in {"run_tool", "run_tool_on_file"}:
-        return invoke_tool(run, agent, person, action, bases)
+    if kind in TOOL_HELP:
+        if not run.get("agent_tools"):
+            return {"kind": "invalid", "agent": agent, "text": "Action unavailable."}
+        if snapshot is None:
+            snapshot = tool_snapshot(run, agent)
+        try:
+            if kind in tool_data.ACTIONS:
+                return tool_data.act(run, agent, action, ref, snapshot["data"])
+            if kind in {"document_tool", "read_tool_docs"}:
+                return documentation(run, agent, person, action, snapshot)
+        except ValueError as exc:
+            person["workspace_result"] = {"error": str(exc)}
+            return {"kind": "invalid", "agent": agent, "requested": kind, "text": str(exc)}
+    if kind in TOOL_RUNS:
+        return invoke_tool(run, agent, person, action, bases, ref, snapshot)
     if kind == "read_tool_result":
         return show_tool_result(agent, person, int(action["page"]))
     if kind in workboard.ACTIONS:
@@ -317,7 +428,11 @@ def act(run, agent, person, action, ref, bases=None):
 
 
 def history(run, name):
-    records = [dict(ref=ref, **record) for ref, record in versions(run).items() if record["file"] == name]
+    all_records = versions(run)
+    records = [dict(ref=ref, **record) for ref, record in all_records.items() if record["file"] == name]
+    for record in records:
+        if "steps" in record:
+            record["pipeline"] = [{"file": all_records[r]["file"], "revision": r} for r in record["steps"]]
     return {"current": heads(run).get(name), "revisions": records}
 
 
@@ -342,11 +457,14 @@ def observer_view(run):
         "x": x, "y": y, "radius": SITE_RADIUS,
         "bounds": {"left": left, "top": top, "width": width, "height": height},
         "discovered": [key for key, person in run["agents"].items() if person.get("workspace_found")],
+        **({"data": tool_data.observer_view(run)} if run.get("agent_tools") else {}),
         "files": [{"name": name, "text": file["text"], "writer": file["writer"],
                    "tool": file.get("tool", False),
                    "revision": file.get("revision"),
                    "revisions": len(file.get("versions", {})),
                    "comments": sum(len(version.get("comments", [])) for version in file.get("versions", {}).values()),
+                   **({"docs": sum(len(v.get("docs", [])) for v in file.get("versions", {}).values())}
+                      if run.get("agent_tools") else {}),
                    "drafts": sum(version["draft"] for version in file.get("versions", {}).values())}
                   for name, file in sorted(run.get("files", {}).items())],
         "work": [workboard.summary(ref, task) for ref, task in run.get("workboard", {}).items()],

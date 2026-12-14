@@ -7,6 +7,9 @@ import operator
 
 BYTE_LIMIT = 8192
 NODE_LIMIT = 96
+DEPTH_LIMIT = 32
+STEP_LIMIT = 4
+ENGINE = "bounded-json-v1"
 
 BINARY = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
@@ -33,18 +36,29 @@ HELP = (
 )
 
 
-def compile_expression(source):
+def parse_expression(source):
     if len(source.encode()) > BYTE_LIMIT:
         raise ValueError("The tool expression is too large.")
     try:
-        tree = ast.parse(source.strip(), mode="eval")
+        return ast.parse(source.strip(), mode="eval")
     except (SyntaxError, RecursionError, ValueError):
         raise ValueError("Write a single expression using the workspace tool syntax.") from None
+
+
+def compile_expression(source, *, strict=True):
+    return validate_expression(parse_expression(source), strict=strict)
+
+
+def validate_expression(tree, *, strict=True):
     nodes = list(ast.walk(tree))
     if len(nodes) > NODE_LIMIT or any(type(node) not in NODES for node in nodes):
         raise ValueError("The tool contains unsupported or too many operations.")
     functions = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
     for node in nodes:
+        if strict and isinstance(node, ast.Constant):
+            if type(node.value) not in (str, int, float, bool, type(None)):
+                raise ValueError("Use JSON-compatible literals.")
+            bounded(node.value)
         if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id in FUNCTIONS):
             raise ValueError("Use one of the listed workspace tool functions.")
         if isinstance(node, ast.Name) and id(node) not in functions and node.id != "data":
@@ -52,19 +66,68 @@ def compile_expression(source):
     return tree.body
 
 
-def bounded(value):
+def plan(name, source, snapshot, records):
+    """Resolve a top-level pipe once, using only published heads in the decision snapshot."""
+    tree = parse_expression(source)
+    root = tree.body
+    if not (isinstance(root, ast.Call) and isinstance(root.func, ast.Name) and root.func.id == "pipe"):
+        validate_expression(tree)
+        return {}
+    if root.keywords or not 2 <= len(root.args) <= STEP_LIMIT:
+        raise ValueError("A pipe takes two to four quoted tool names.")
+    components, steps = [], []
+    for arg in root.args:
+        if not isinstance(arg, ast.Constant) or type(arg.value) is not str or arg.value == name:
+            raise ValueError("Use quoted names of other tools in a pipe.")
+        ref = snapshot.get(arg.value)
+        program = records.get(ref)
+        if not program or program["file"] != arg.value or not program.get("tool") or program.get("draft"):
+            raise ValueError("A pipe component is unavailable.")
+        components.append(ref)
+        steps.extend(program.get("steps", [ref]))
+        if len(steps) > STEP_LIMIT:
+            raise ValueError("A pipe may contain at most four expression steps, including nested pipes.")
+    return {"components": components, "steps": steps}
+
+
+def check_number(value):
     if type(value) is int and value.bit_length() > 128 or type(value) is float and not math.isfinite(value):
         raise ValueError("The tool produced an out-of-range number.")
+
+
+def check_value(value, depth=0):
+    if depth > DEPTH_LIMIT:
+        raise ValueError("Tool data is nested too deeply.")
+    check_number(value)
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, list):
+        for item in value:
+            check_value(item, depth + 1)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("JSON object keys must be strings.")
+            check_value(key, depth + 1)
+            check_value(item, depth + 1)
+
+
+def bounded(value, *, strict=True):
     if type(value) is slice:
         return value
+    if strict:
+        check_value(value)
+    else:
+        # Original single expressions allow numeric dictionary keys and deeper JSON.
+        check_number(value)
     if len(json.dumps(value, ensure_ascii=True, allow_nan=False)) > BYTE_LIMIT:
         raise ValueError("The tool produced too much data.")
     return value
 
 
-def evaluate(node, data):
+def evaluate(node, data, *, strict=True):
     def value(child):
-        return bounded(evaluate(child, data))
+        return bounded(evaluate(child, data, strict=strict), strict=strict)
 
     match node:
         case ast.Constant(value=literal):
@@ -104,15 +167,43 @@ def evaluate(node, data):
             raise ValueError("Unsupported tool expression.")
 
 
-def run(source, raw_input):
+def load_data(raw_input, *, strict=True):
     if len(raw_input.encode()) > BYTE_LIMIT:
         raise ValueError("The tool input is too large.")
-    expression = compile_expression(source)
     try:
-        data = bounded(json.loads(raw_input))
+        return bounded(json.loads(raw_input), strict=strict)
     except (ValueError, RecursionError):
         raise ValueError("Enter bounded JSON text as tool input.") from None
+
+
+def run(source, raw_input, *, strict=True):
+    expression = compile_expression(source, strict=strict)
+    data = load_data(raw_input, strict=strict)
     try:
-        return bounded(evaluate(expression, data))
+        return bounded(evaluate(expression, data, strict=strict), strict=strict)
     except (ArithmeticError, TypeError, LookupError, RecursionError):
         raise ValueError("The tool could not use this input. Check the types, keys, and indexes.") from None
+
+
+def execute(records, revision, raw_input):
+    """Only immutable expression revisions receive values, never the workspace or agent."""
+    program = records.get(revision)
+    if not program or not program.get("tool"):
+        raise ValueError("Tool unavailable.")
+    steps = program.get("steps", [revision])
+    if not 1 <= len(steps) <= STEP_LIMIT:
+        raise ValueError("Invalid pipe length.")
+    trace = []
+    raw = raw_input
+    for ref in steps:
+        step = records.get(ref)
+        if not step or not step.get("tool") or "steps" in step:
+            raise ValueError("Tool revision unavailable.")
+        try:
+            raw = json.dumps(run(step["text"], raw), ensure_ascii=False, allow_nan=False)
+        except ValueError as exc:
+            if len(steps) == 1:
+                raise
+            raise ValueError(f"Step {len(trace) + 1} ({step['file']}): {exc}") from None
+        trace.append({"file": step["file"], "revision": ref})
+    return raw, trace

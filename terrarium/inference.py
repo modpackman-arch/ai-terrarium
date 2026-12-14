@@ -2,6 +2,7 @@ import json
 
 import httpx
 
+from . import society
 from .world import DEFAULT_THINKING_TOKENS, SYSTEM_PROMPT
 from .text import PAGE_NUMBER, PAGE_PATTERN
 from .memory import DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_RETRIEVAL_TOKEN_BUDGET, estimate_tokens
@@ -41,15 +42,50 @@ def remove_reference(view, action, field, ref):
                     view.pop("new_abilities", None)
 
 
+def shorten_society(view):
+    """Keep each decision tied to complete, visible terms, even under context pressure."""
+    data = view.get("society")
+    if not data:
+        return False
+    for key in ("signs", "library", "agreements", "stores", "proposals"):
+        rows = data.get(key)
+        if not rows:
+            continue
+        row = rows.pop(0)
+        if not rows:
+            del data[key]
+        data["partial"] = True
+        if key == "signs" and row.get("own"):
+            for section in ("actions", "action_help", "new_abilities"):
+                view.get(section, {}).pop("remove_sign", None)
+        elif key == "library":
+            for action in ("read_entry", "remove_entry"):
+                remove_reference(view, action, "entry", row["ref"])
+        elif key == "agreements":
+            remove_reference(view, "end_agreement", "agreement", row["ref"])
+        elif key == "stores":
+            for material in row["stock"]:
+                remove_reference(view, "withdraw", "unit", f"{row['store']}/{material}")
+        elif key == "proposals":
+            for action in ("accept_proposal", "decline_proposal", "cancel_proposal"):
+                remove_reference(view, action, "proposal", row["ref"])
+        return True
+    if data.pop("reading", None):
+        data["partial"] = True
+        return True
+    return False
+
+
 def shorten_workspace(view):
     folder = view.get("folder", {})
-    for key, field in (("work", "task"), ("revisions", "revision"), ("watched_updates", None)):
+    for key, field in (("work", "task"), ("revisions", "revision"), ("watched_updates", None),
+                       ("data", "data_key")):
         entries = folder.get(key, [])
         if len(entries) > 1:
             removed = entries.pop(0)
             if field:
                 for action in list(view["actions"]):
-                    remove_reference(view, action, field, removed["ref"])
+                    remove_reference(view, action, field, removed["key" if key == "data" else "ref"])
             return True
     return False
 
@@ -73,6 +109,7 @@ def model_view(
     memory_budget=DEFAULT_MEMORY_RESERVE,
     view_budget=None,
     *,
+    memory_count=None,
     total_context_tokens=DEFAULT_CONTEXT_WINDOW_TOKENS,
     schema_tokens=None,
     output_tokens=0,
@@ -115,14 +152,16 @@ def model_view(
         limit = min(available, max(0, int(memory_budget)))
         memories[:] = [item for item in memories if memory_tokens([item]) <= limit]
         memories.sort(key=lambda item: item.get("score", 0.0), reverse=True)
+        if memory_count is not None:
+            del memories[memory_count:]
         while memories and memory_tokens(memories) > limit:
             memories.pop()
         if not memories:
             view.pop("recalled_memories", None)
 
     optional_lists = (
-        "memory", "messages", "marks", "receipts", "public_board", "group_links",
-        "shared_groups", "group_invitations", "signals", "groups",
+        "spatial_memory", "memory", "messages", "marks", "receipts", "public_board", "group_links",
+        "shared_groups", "group_invitations", "signals", "groups", "inheritance",
     )
     while view_tokens() > available:
         progressed = False
@@ -138,6 +177,12 @@ def model_view(
                     kind = "answer_mark" if key == "marks" else "answer_signal"
                     if isinstance(removed, dict) and removed.get("ref"):
                         remove_reference(view, kind, "to", removed["ref"])
+                elif key == "memory" and view.get("memory_refs"):
+                    ref = view["memory_refs"].pop(0)
+                    for action in ("edit_note", "forget_note"):
+                        remove_reference(view, action, "note", ref)
+                    if not view["memory_refs"]:
+                        del view["memory_refs"]
                 elif key == "messages" and isinstance(removed, dict) and removed.get("ref"):
                     remove_reference(view, "reply_message", "reply_to", removed["ref"])
                 progressed = True
@@ -147,7 +192,7 @@ def model_view(
 
         # Shorten remaining observation/workspace prose before removing any
         # recalled memory. Each helper reports whether it reduced the view.
-        if shorten_text(view) or shorten_workspace(view):
+        if shorten_text(view) or shorten_workspace(view) or shorten_society(view):
             continue
 
         memories = view.get("recalled_memories")
@@ -279,12 +324,53 @@ class Inference:
         }
 
 
-def demo_action(view, person, width, height):
+def demo_tool_action(folder, options, turn):
+    """A small versioning experiment for a demo that starts in the workspace."""
+    tools = folder["tool_heads"]
+    score = tools.get("score.tool")
+    recipe = 'pipe("total.tool", "scale.tool")'
+    if turn == 1 and "total.tool" not in tools:
+        return {"action": "make_tool", "name": "total.tool", "text": "sum(data)"}
+    if turn in (2, 8) and "total.tool" in tools:
+        return {"action": "make_tool", "name": "scale.tool", "text": "data * 2" if turn == 2 else "data * 3"}
+    if turn in (3, 10) and {"total.tool", "scale.tool"} <= tools.keys():
+        return {"action": "make_tool", "name": "score.tool", "text": recipe}
+    if turn == 4 and score in options.get("document_tool", {}).get("revision", []):
+        return {"action": "document_tool", "revision": score, "text": "Doubles a list's sum. Example [2,3,5] gives 20."}
+    if turn == 5:
+        return {"action": "store_data", "scope": "shared", "name": "samples", "text": "[2,3,5]"}
+    if turn in (6, 9, 11) and score and "shared/samples" in options.get("run_tool_on_data", {}).get("data_key", []):
+        return {"action": "run_tool_on_data", "name": "score.tool", "data_key": "shared/samples"}
+    if turn == 7 and "save_tool_result" in options:
+        return {"action": "save_tool_result", "result": folder["last_tool_result"]["ref"],
+                "scope": "private", "name": "baseline"}
+    if turn == 12:
+        for row in folder.get("revisions", []):
+            if row["file"] == "score.tool" and row.get("docs") and row["ref"] != score:
+                return {"action": "run_tool_version", "revision": row["ref"], "text": "[2,3,5]"}
+
+
+def demo_action(view, person, width, height, *, agent=""):
     options = view["actions"]
     answerable = options.get("answer_signal", {}).get("to", [])
     for signal in reversed(person["signals"]):
         if signal["ref"] in answerable and not signal.get("replies"):
             return {"action": "answer_signal", "to": signal["ref"], "text": "I received the signal. What produced it?"}
+    if view.get("inheritance") and "remember" in options:
+        return {"action": "remember", "text": view["inheritance"][0]["text"]}
+    if "leave_legacy" in options and "clear_legacy" not in options:
+        x, y = view["location"]
+        return {"action": "leave_legacy", "text": f"First stop = ({x}, {y})"}
+    if "society" in view:
+        if action := society.demo_action(view, person["turns"] + 1, agent):
+            return action
+    if "tool_heads" in view.get("folder", {}):
+        if action := demo_tool_action(view["folder"], options, person["turns"] + 1):
+            return action
+    if "build" in options:
+        return {"action": "build", "structure": options["build"]["structure"][0]}
+    if "gather" in options and not view["environment"].get("structure") and person["turns"] % 4 != 3:
+        return {"action": "gather", "material": options["gather"]["material"][0]}
     if folder := view.get("folder"):
         name = "survey.txt"
         if name not in folder["files"]:
@@ -393,14 +479,21 @@ async def gemini_action(http, endpoint, headers, model, prompt, schema, reasonin
                  **trace(summary if reasoning else "", "Provider reasoning summary")}
 
 
+def prompt_suffix(provider, wire_mode):
+    suffix = ""
+    if provider and wire_mode != "structured":
+        suffix = '\nReturn a JSON object with the selected action under "action" and its fields.'
+    if provider == "deepseek" and wire_mode == "chat":
+        suffix += '\nJSON shape: {"action":"<selected action>"} plus the listed fields for that action.'
+    return suffix
+
+
 async def hosted_action(http, provider, key, view, reasoning, model=None, wire_mode="structured", *,
                         system_prompt=SYSTEM_PROMPT):
     endpoint, headers = provider_connection(provider, key)
     model = model or HOSTED_MODELS[provider]
     schema = hosted_schema(view["actions"])
-    prompt = encode(view)
-    if wire_mode != "structured":
-        prompt += '\nReturn a JSON object with the selected action under "action" and its fields.'
+    prompt = encode(view) + prompt_suffix(provider, wire_mode)
     if provider == "gemini":
         return await gemini_action(http, endpoint, headers, model, prompt,
                                    schema if wire_mode == "structured" else None, reasoning, system_prompt)
@@ -417,7 +510,6 @@ async def hosted_action(http, provider, key, view, reasoning, model=None, wire_m
         if provider == "deepseek":
             body["reasoning_effort"] = "low" if reasoning else "none"
             body["response_format"] = {"type": "json_object"}
-            body["messages"][-1]["content"] += '\nJSON shape: {"action":"<selected action>"} plus the listed fields for that action.'
         response = await http.post(endpoint + "/chat/completions", headers=headers, json=body)
         response.raise_for_status()
         data = response.json()

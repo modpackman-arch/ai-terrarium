@@ -2,6 +2,7 @@ from collections import Counter, defaultdict
 from statistics import median
 
 from . import workspace
+from .behaviour import Behaviour
 from .messages import MESSAGE_ACTIONS
 
 MESSAGE_KINDS = MESSAGE_ACTIONS | {"mark", "answer_mark"}
@@ -36,7 +37,8 @@ def record_opportunities(counts, view, kind):
         counts["both_channels"]["public"] += kind == "post_public"
 
 
-def summarize(events):
+def summarize(events, *, run=None):
+    behaviour = Behaviour(run) if run else None
     sent = {}
     observations = {}
     clocks = defaultdict(dict)
@@ -59,6 +61,8 @@ def summarize(events):
     opportunities = {"nearby": Counter(eligible=0, spoken=0), "workspace": Counter(eligible=0, used=0),
                      "both_channels": Counter(eligible=0, private=0, public=0)}
     for index, event in enumerate(events):
+        if behaviour:
+            behaviour.record(event)
         kind = event["kind"]
         turn = event.get("turn")
         if kind == "signal":
@@ -73,7 +77,9 @@ def summarize(events):
             view = event["view"]
             for signal in view.get("signals", []):
                 sent.setdefault(signal["ref"], ("signal", None))
-            observations[event["attempt"]] = own_turn, index, view
+            # Only the latest attempt for each agent can still commit. Holding all
+            # fitted inputs here would keep most of a long run's log in memory.
+            observations[agent] = event["attempt"], own_turn, index, view
             targets = matching_actions(view)
             replyable.update((agent, ref) for ref in targets if ref in sent and sent[ref][1] != agent)
             for ref in refs_in(view):
@@ -99,7 +105,8 @@ def summarize(events):
             if discovery["forum_open_turn"] is None and event.get("board_change") == "opened":
                 discovery["forum_open_turn"] = turn
             attempt = event.get("attempt")
-            observation = observations.get(attempt)
+            latest = observations.get(event.get("agent"))
+            observation = latest[1:] if latest and latest[0] == attempt else None
             if kind in FAILED:
                 decisions[kind] += 1
             elif observation:
@@ -154,6 +161,7 @@ def summarize(events):
             latencies[channel].append(replies[key])
     signal_counts = channels.get("signal", Counter())
     return {
+        **({"behaviour": behaviour.finish()} if behaviour else {}),
         "first_replies": {channel: {"count": len(values), "median_turns": median(values)}
                           for channel, values in sorted(latencies.items())},
         "reply_opportunities": {channel: {"exposed": counts["exposed"], "replyable": counts["replyable"],

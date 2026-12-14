@@ -33,6 +33,9 @@ import time
 from collections import Counter
 from typing import Any
 
+from .text import statements
+from .transactions import transaction, transactional
+
 # ---------------------------------------------------------------------------
 # Memory type constants
 # ---------------------------------------------------------------------------
@@ -79,6 +82,16 @@ CHARS_PER_TOKEN = 4.0
 def estimate_tokens(text: str) -> int:
     """Rough token count for a string (no external tokenizer dependency)."""
     return max(1, math.ceil(len(text) / CHARS_PER_TOKEN))
+
+
+def retention(age: int, half_life: int) -> float:
+    """Optional age weighting, independent of wall time and retrieval frequency."""
+    return 2 ** (-max(0, age) / half_life) if half_life else 1.0
+
+
+def cognitive_enabled(config: dict) -> bool:
+    return bool(config.get("cognitive_memory") and config.get("auto_create", True)
+                and config.get("mode") in ("semantic", "full"))
 
 
 def _validate_agent_ids(agent_ids: list[str] | None) -> list[str]:
@@ -442,6 +455,7 @@ class MemoryStore:
                 """
             )
             # Backfill columns added after the table was first created.
+            existing = {row[1] for row in self.db.execute("PRAGMA table_info(agent_memories)")}
             for column, definition in (
                 ("occurrence_count", "INTEGER NOT NULL DEFAULT 1"),
                 ("first_round", "INTEGER"),
@@ -451,13 +465,10 @@ class MemoryStore:
                 ("event_ref", "TEXT"),
                 ("archived", "INTEGER NOT NULL DEFAULT 0"),
             ):
-                try:
+                if column not in existing:
                     self.db.execute(
                         f"ALTER TABLE agent_memories ADD COLUMN {column} {definition}"
                     )
-                except Exception:
-                    # Column already present or ALTER not supported; ignore.
-                    pass
 
     # -- index helpers ----------------------------------------------------
 
@@ -473,7 +484,7 @@ class MemoryStore:
         rows = self.db.execute(
             """
             SELECT id, content FROM agent_memories
-            WHERE run_id=? AND agent_id=? ORDER BY id
+            WHERE run_id=? AND agent_id=? AND archived=0 ORDER BY id
             """,
             (self.run_id, agent_id),
         ).fetchall()
@@ -493,7 +504,7 @@ class MemoryStore:
         rows = self.db.execute(
             """
             SELECT id, content FROM agent_memories
-            WHERE run_id=? AND agent_id=? ORDER BY id
+            WHERE run_id=? AND agent_id=? AND archived=0 ORDER BY id
             """,
             (self.run_id, agent_id),
         ).fetchall()
@@ -516,6 +527,7 @@ class MemoryStore:
         ).fetchall()
         return {row["memory_id"]: json.loads(row["vector"]) for row in rows}
 
+    @transactional
     def save_neural_embeddings(
         self, agent_id: str, model: str, vectors: dict[int, list[float]]
     ) -> None:
@@ -524,16 +536,18 @@ class MemoryStore:
             return
         self.db.executemany(
             """INSERT OR REPLACE INTO memory_embeddings
-               (run_id, agent_id, memory_id, model, vector) VALUES (?, ?, ?, ?, ?)""",
+               (run_id, agent_id, memory_id, model, vector)
+               SELECT run_id, agent_id, id, ?, ? FROM agent_memories
+               WHERE run_id=? AND agent_id=? AND id=? AND archived=0""",
             [
-                (self.run_id, agent_id, memory_id, model, json.dumps(vector))
+                (model, json.dumps(vector), self.run_id, agent_id, memory_id)
                 for memory_id, vector in vectors.items()
             ],
         )
-        self.db.commit()
 
     # -- write ------------------------------------------------------------
 
+    @transactional
     def add(
         self,
         *,
@@ -584,7 +598,6 @@ class MemoryStore:
         )
         self._index_for(agent_id).add(memory_id, content)
         self._embedding_index_for(agent_id).add(memory_id, content)
-        self.db.commit()
         return entry
 
     def find_recent_duplicate(
@@ -602,16 +615,16 @@ class MemoryStore:
         row = self.db.execute(
             """
             SELECT * FROM agent_memories
-            WHERE run_id=? AND agent_id=? AND memory_type=? AND is_summary=0
+            WHERE run_id=? AND agent_id=? AND memory_type=? AND is_summary=0 AND archived=0
               AND content=?
-              AND COALESCE(location_x, 0)=COALESCE(?, 0)
-              AND COALESCE(location_y, 0)=COALESCE(?, 0)
+              AND location_x IS ? AND location_y IS ?
             ORDER BY id DESC LIMIT 1
             """,
             (self.run_id, agent_id, memory_type, content, location_x, location_y),
         ).fetchone()
         return MemoryEntry.from_row(dict(row)) if row else None
 
+    @transactional
     def increment_occurrence(
         self,
         memory_id: int,
@@ -633,12 +646,12 @@ class MemoryStore:
                 latest_round=?,
                 latest_turn=?,
                 event_ref=COALESCE(?, event_ref)
-            WHERE id=?
+            WHERE id=? AND run_id=? AND archived=0
             """,
-            (round, turn, event_ref, memory_id),
+            (round, turn, event_ref, memory_id, self.run_id),
         )
-        self.db.commit()
 
+    @transactional
     def update(
         self,
         memory_id: int,
@@ -684,9 +697,27 @@ class MemoryStore:
             f"UPDATE agent_memories SET {', '.join(updates)} WHERE id=?",
             params,
         )
-        self.db.commit()
         return self.get(memory_id)
 
+    def archive_note(self, agent_id: str, note: str) -> list[int]:
+        """Keep superseded versions for audit, outside retrieval and the vector cache."""
+        with transaction(self.db):
+            rows = self.db.execute(
+                """UPDATE agent_memories SET archived=1
+                   WHERE run_id=? AND agent_id=? AND memory_type=? AND event_ref=? AND archived=0
+                   RETURNING id""", (self.run_id, agent_id, VOLUNTARY, note),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
+            self.db.executemany(
+                "DELETE FROM memory_embeddings WHERE run_id=? AND agent_id=? AND memory_id=?",
+                [(self.run_id, agent_id, mid) for mid in ids],
+            )
+        for mid in ids:
+            self._index_for(agent_id).remove(mid)
+            self._embedding_index_for(agent_id).remove(mid)
+        return ids
+
+    @transactional
     def delete(self, memory_id: int) -> bool:
         """Delete a memory (voluntary deletion). Returns True if removed."""
         row = self.db.execute(
@@ -702,7 +733,6 @@ class MemoryStore:
             (self.run_id, memory_id),
         )
         self.db.execute("DELETE FROM agent_memories WHERE id=?", (memory_id,))
-        self.db.commit()
         return True
 
     def get(self, memory_id: int) -> MemoryEntry | None:
@@ -785,6 +815,7 @@ class MemoryStore:
         query_embedding: list[float] | None = None,
         embedding_vectors: dict[int, list[float]] | None = None,
         type_token_budgets: dict[str, int] | None = None,
+        decay_half_life: int = 0,
     ) -> list[tuple[MemoryEntry, float, dict[str, float]]]:
         """Retrieve relevant memories for an agent.
 
@@ -832,7 +863,6 @@ class MemoryStore:
             self.last_retrieval_diagnostics = list(diagnostic_by_id.values())
             return []
 
-        now = time.time()
         current_round = round
 
         # Prefer supplied neural vectors (e.g. Ollama), then local feature
@@ -909,6 +939,9 @@ class MemoryStore:
                 + 0.15 * components["frequency"]
                 + 0.15 * components["importance"]
             )
+            if decay_half_life:
+                components["retention"] = retention(current_round - latest_rounds[entry.id], decay_half_life)
+                combined *= components["retention"]
             scored.append((entry, combined, components))
             diagnostic = diagnostic_by_id[entry.id]
             diagnostic["score"] = builtins.round(combined, 6)
@@ -972,7 +1005,15 @@ class MemoryStore:
         """Log which memories were supplied to an inference (for evaluation)."""
         if not entries:
             return
-        with self.db:
+        with transaction(self.db):
+            now = time.time()
+            updated = self.db.executemany(
+                """UPDATE agent_memories SET retrieval_count=retrieval_count+1, last_retrieved=?
+                   WHERE id=? AND run_id=? AND agent_id=? AND archived=0""",
+                [(now, entry.id, self.run_id, agent_id) for entry, _, _ in entries],
+            )
+            if updated.rowcount != len(entries):
+                raise ValueError("Retrieval includes an unavailable memory.")
             self.db.execute(
                 """
                 INSERT INTO memory_retrievals
@@ -984,19 +1025,13 @@ class MemoryStore:
                     self.run_id, agent_id, round_num, turn,
                     json.dumps([e.id for e, _, _ in entries]),
                     json.dumps([round(float(s), 4) for _, s, _ in entries]),
-                    token_budget, tokens_used, time.time(),
+                    token_budget, tokens_used, now,
                 ),
             )
-        # Bump retrieval counters.
-        for entry, _, _ in entries:
-            self.db.execute(
-                "UPDATE agent_memories SET retrieval_count=retrieval_count+1, last_retrieved=? WHERE id=?",
-                (time.time(), entry.id),
-            )
-        self.db.commit()
 
     # -- consolidation ----------------------------------------------------
 
+    @transactional
     def consolidate(
         self,
         agent_id: str,
@@ -1025,20 +1060,13 @@ class MemoryStore:
             agent_id, memory_type=EPISODIC, include_summaries=True,
         )
         covered_ids: set[int] = set()
-        summary_rounds: list[int] = []
         for entry in summaries:
             if entry.is_summary:
-                summary_rounds.append(entry.round)
                 if entry.source_ref:
                     try:
                         covered_ids.update(json.loads(entry.source_ref))
                     except (ValueError, TypeError):
                         pass
-        last_summary_round = max(summary_rounds) if summary_rounds else 0
-
-        # Determine the cutoff: consolidate everything older than the most
-        # recent `max_rounds_back` rounds (if set), otherwise everything
-        # older than the last summary boundary.
         if max_rounds_back is None:
             # Consolidate all but the most recent 25% of episodic memories.
             keep_count = max(1, len(episodic) // 4)
@@ -1106,7 +1134,6 @@ class MemoryStore:
                 )
             created.append(summary)
 
-        self.db.commit()
         return created
 
     # -- stats for inspector ----------------------------------------------
@@ -1124,18 +1151,18 @@ class MemoryStore:
             by_provenance[entry.provenance] = by_provenance.get(entry.provenance, 0) + 1
             total_tokens += entry.token_count
             total_retrievals += entry.retrieval_count
-        # Simple contradiction heuristic: same topic keywords, different
-        # content, both marked as claims or assumptions.
-        semantic_entries = [
-            e for e in entries if e.memory_type == SEMANTIC and not e.is_summary
-        ]
-        for i, a in enumerate(semantic_entries):
-            for b in semantic_entries[i + 1:]:
-                if _shares_topic(a.content, b.content) and a.content != b.content:
-                    contradictory.append({
-                        "a": a.to_dict(),
-                        "b": b.to_dict(),
-                    })
+        # Compare explicit assertions on the same topic. Two separate
+        # discoveries often share words without contradicting one another.
+        topics = {}
+        for entry in entries:
+            if entry.memory_type != SEMANTIC or entry.is_summary:
+                continue
+            for topic, value, _ in statements(entry.content):
+                latest, original = topics.setdefault(topic, (value.casefold(), entry))
+                if latest != value.casefold() and original.id != entry.id:
+                    contradictory.append({"a": original.to_dict(), "b": entry.to_dict()})
+            if len(contradictory) >= 10:
+                break
         return {
             "agent_id": agent_id,
             "total_memories": len(entries),
@@ -1193,26 +1220,6 @@ class MemoryStore:
         ]
 
 
-def _shares_topic(a: str, b: str) -> bool:
-    """Crude heuristic: two texts share a topic if they have >=2 content words
-    in common and neither is a substring of the other."""
-    ta = set(_tokens(a))
-    tb = set(_tokens(b))
-    stop = {
-        "the", "a", "an", "and", "or", "but", "if", "then", "else", "when",
-        "at", "from", "by", "to", "of", "in", "on", "for", "with", "without",
-        "i", "you", "he", "she", "it", "we", "they", "me", "him", "her",
-        "us", "them", "my", "your", "his", "its", "our", "their",
-        "is", "are", "was", "were", "be", "been", "being", "have", "has",
-        "had", "do", "does", "did", "will", "would", "could", "should",
-        "may", "might", "must", "can", "this", "that", "these", "those",
-        "there", "here", "not", "no", "yes", "ok", "okay",
-    }
-    ta -= stop
-    tb -= stop
-    return len(ta & tb) >= 2
-
-
 # ---------------------------------------------------------------------------
 # Configuration helpers
 # ---------------------------------------------------------------------------
@@ -1266,6 +1273,10 @@ def memory_config(run: dict[str, Any]) -> dict[str, Any]:
         "max_episodic_entries": cfg.get("max_episodic_entries", DEFAULT_MAX_EPISODIC_ENTRIES),
         "max_semantic_entries": cfg.get("max_semantic_entries", DEFAULT_MAX_SEMANTIC_ENTRIES),
         "auto_create": cfg.get("auto_create", True),
+        # Runs recorded before cognitive memory keep their original behaviour.
+        "cognitive_memory": cfg.get("cognitive_memory", False),
+        "reflection_interval": cfg.get("reflection_interval", 0),
+        "decay_half_life": cfg.get("decay_half_life", 0),
         "embedding_backend": backend,
         "embedding_model": cfg.get("embedding_model", DEFAULT_EMBEDDING_MODEL),
     }

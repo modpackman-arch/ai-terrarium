@@ -32,7 +32,8 @@ def accessible(run, agent):
 
 def visible(run, agent):
     eligible = accessible(run, agent)
-    pending = next((item for item in eligible if item.get("ref") and not item.get("answered")), None)
+    pending = next((item for item in eligible if item.get("ref") and not item.get("answered")
+                    and item["from"] in run["agents"]), None)
     unread = next((item for item in eligible if item.get("unread") and item is not pending), None)
     picked = [item for item in (pending, unread) if item is not None]
     remainder = [item for item in eligible if all(item is not chosen for chosen in picked)]
@@ -103,7 +104,7 @@ def publish(run, agent, kind, ref, text, *, to=None, group=None, link=None, near
 
 def respond(run, agent, action, ref, nearby):
     item = next((m for m in accessible(run, agent) if m.get("ref") == action["reply_to"] and m["from"] != agent), None)
-    if item is None:
+    if item is None or item["from"] not in run["agents"]:
         return {"kind": "invalid", "agent": agent, "text": "Message unavailable."}
     source, kind = item["from"], item["via"]
     targets = ()
