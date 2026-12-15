@@ -190,6 +190,12 @@ def model_view(
         if progressed:
             continue
 
+        # Keep the final message or signal intact ahead of the optional counts.
+        if view.pop("turns_on_current_tile", None) is not None:
+            continue
+        if view.pop("consecutive_waits", None) is not None:
+            continue
+
         # Shorten remaining observation/workspace prose before removing any
         # recalled memory. Each helper reports whether it reduced the view.
         if shorten_text(view) or shorten_workspace(view) or shorten_society(view):

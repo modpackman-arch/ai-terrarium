@@ -1,6 +1,7 @@
 from .abilities import contact
 
 MAX_INBOX = 32
+FULL_TEXT_TURNS = 3
 MESSAGE_ACTIONS = {"direct", "say_nearby", "group_post", "bridge_post", "post_public", "reply_message"}
 
 
@@ -40,6 +41,12 @@ def visible(run, agent):
     return remainder[-(6 - len(picked)):] + picked
 
 
+def earlier_mail(person, item):
+    """Age only mail that actually made it into this agent's fitted input."""
+    return ("preview_turn" in item and not item.get("unread")
+            and person["turns"] - item["preview_turn"] >= FULL_TEXT_TURNS)
+
+
 def agent_view(run, agent, item):
     if "ref" not in item:
         return item
@@ -51,14 +58,19 @@ def agent_view(run, agent, item):
         view["to"] = item["to"]
     if source != agent and item.get("answered"):
         view["replied"] = True
+    person = run["agents"][agent]
+    if earlier_mail(person, item):
+        view.update(text="", truncated=True, previewed_turns_ago=person["turns"] - item["preview_turn"])
     return view
 
 
-def acknowledge(person, view):
+def acknowledge(person, view, *, track_age=False):
     refs = {item.get("ref") for item in view.get("messages", [])}
     for item, _ in person["inbox"]:
         if "ref" in item and item["ref"] in refs:
             item["unread"] = False
+            if track_age:
+                item.setdefault("preview_turn", person["turns"])
 
 
 def receipt(run, agent, text):
@@ -102,6 +114,10 @@ def publish(run, agent, kind, ref, text, *, to=None, group=None, link=None, near
     return event
 
 
+def in_range(speaker, nearby):
+    return any(speaker in targets for targets in nearby.values())
+
+
 def respond(run, agent, action, ref, nearby):
     item = next((m for m in accessible(run, agent) if m.get("ref") == action["reply_to"] and m["from"] != agent), None)
     if item is None or item["from"] not in run["agents"]:
@@ -110,7 +126,7 @@ def respond(run, agent, action, ref, nearby):
     targets = ()
     new_contact = False
     if kind == "say_nearby":
-        if not any(source in targets for targets in nearby.values()):
+        if not in_range(source, nearby):
             return {"kind": "invalid", "agent": agent, "text": "The speaker is out of range."}
         targets = (source,)
         new_contact = contact(run, agent, source, "speech")

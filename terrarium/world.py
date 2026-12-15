@@ -166,7 +166,8 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
                width=WIDTH, height=HEIGHT, spawns=(), round_limit=None,
                thinking_tokens=DEFAULT_THINKING_TOKENS, workspace_width=None, workspace_height=None,
                memory_config=None, disable_inspect_terrain=False, spatial_memory=True, environment_config=None,
-               societies=False, agent_tools=False, generation_config=None):
+               societies=False, agent_tools=False, generation_config=None, show_wait_count=True,
+               show_tile_count=True):
     sites = spawn_sites(width, height)
     random.Random(seed).shuffle(sites)
     if spawns and len(spawns) != count:
@@ -196,6 +197,8 @@ def create_run(seed, count, mode, now, reasoning=True, parallel=False, local_slo
         "reasoning": reasoning, "agents": agents, "marks": {}, "groups": {},
         "disable_inspect_terrain": disable_inspect_terrain,
         "spatial_memory": spatial_memory,
+        "show_wait_count": show_wait_count,
+        "show_tile_count": show_tile_count,
         "files": {}, "signal_count": 0, "round": 1, "cursor": 0, "turns": 0, "attempts": 0,
         "started": now, "deadline": now + SECONDS, "status": "running",
         "reason": "", "epoch": 0, "errors": 0,
@@ -240,12 +243,35 @@ def next_agent(run):
     return remaining_agents(run)[0]
 
 
+def automatic_context_enabled(run, person):
+    cfg = run.get("memory_config") or {}
+    return (run["mode"] != "demo"
+            and cfg.get("auto_create", True) and cfg.get("mode") not in ("disabled", "original")
+            and person.get("system_prompt", SYSTEM_PROMPT).strip() == SYSTEM_PROMPT)
+
+
+def show_wait_count(run):
+    # Checkpoints and queued setups may still use the previous option name.
+    return run.get("show_wait_count", run.get("wait_feedback", False))
+
+
 def advance(run, agent, action):
     run["turns"] += 1
     person = run["agents"][agent]
     person["turns"] += 1
     person.pop("inheritance", None)
     person["last"] = action
+    # Count completed turns, never inference attempts. Only a successful move
+    # ends a stay. The arrival turn was not spent entirely on the new tile.
+    track = automatic_context_enabled(run, person)
+    if track and action == "wait" and show_wait_count(run):
+        person["consecutive_waits"] = person.get("consecutive_waits", 0) + 1
+    else:
+        person.pop("consecutive_waits", None)
+    if track and action != "move" and run.get("show_tile_count"):
+        person["turns_on_current_tile"] = person.get("turns_on_current_tile", 0) + 1
+    else:
+        person.pop("turns_on_current_tile", None)
     run["cursor"] += 1
     if run["cursor"] == len(round_agents(run)):
         run["cursor"] = 0
@@ -306,8 +332,11 @@ def choices(run, agent):
             options["create_group"] = {"text": FREE_TEXT}
     if nearby := nearby_destinations(run, agent):
         options["say_nearby"] = {"direction": list(nearby), "text": FREE_TEXT}
+    # Speech stays in the inbox after the speaker leaves. Offer a reply only
+    # when it can reach that speaker in this decision's shared snapshot.
     if replies := [item["ref"] for item in messages.visible(run, agent)
-                   if item.get("ref") and item["from"] != agent and item["from"] in run["agents"]]:
+                   if item.get("ref") and item["from"] != agent and item["from"] in run["agents"]
+                   and (item["via"] != "say_nearby" or messages.in_range(item["from"], nearby))]:
         options["reply_message"] = {"reply_to": replies, "text": FREE_TEXT}
     if groups:
         options["group_post"] = {"group": groups, "text": FREE_TEXT}
@@ -380,7 +409,7 @@ def text_sources(run, agent):
     sources = {}
     for item in entries:
         ref = item.get("ref") or item.get("text_ref")
-        if ref and len(item["text"]) > PREVIEW_CHARS:
+        if ref and (len(item["text"]) > PREVIEW_CHARS or messages.earlier_mail(person, item)):
             sources[ref] = item["text"]
     if (run.get("memory_config") or {}).get("mode") != "disabled":
         for index, text in observed_notes(person):
@@ -435,8 +464,15 @@ def observe(run, agent, options):
         "actions": options,
         "action_help": {name: ACTION_HELP[name] for name in options},
     }
+    if automatic_context_enabled(run, person):
+        if person.get("consecutive_waits") and show_wait_count(run):
+            view["consecutive_waits"] = person["consecutive_waits"]
+        if person.get("turns_on_current_tile") and run.get("show_tile_count"):
+            view["turns_on_current_tile"] = person["turns_on_current_tile"]
     if terrain := visible_terrain(run, person):
         view["terrain"] = terrain
+    if any("previewed_turns_ago" in item for item in inbox):
+        view["action_help"]["read_text"] = "Use a reference and page 1 to reopen earlier mail or read long text."
     if run.get("environment"):
         view["environment"] = environment.view(run, person)
     if person.get("inheritance"):
@@ -588,6 +624,14 @@ def apply(run, agent, action, ref, *, nearby=None, file_bases=None, tool_snapsho
         text = text_sources(run, agent).get(target)
         if text is None or page > page_count(text):
             return {"kind": "invalid", "agent": agent, "text": "Text or page unavailable."}
+        # Reopening a short message restores its preview. Do not keep offering
+        # the same one-page read while the whole message is on screen.
+        if page_count(text) == 1:
+            for item in messages.visible(run, agent):
+                if item.get("ref") == target and messages.earlier_mail(person, item):
+                    item.pop("preview_turn")
+                    person.pop("text_page", None)
+                    return {"kind": kind, "agent": agent, "ref": target, "page": page}
         person["text_page"] = {"ref": target, "page": page, "pages": page_count(text), "text": page_text(text, page)}
         return {"kind": kind, "agent": agent, "ref": target, "page": page}
     if kind in ("say_nearby", "reply_message"):
@@ -712,6 +756,8 @@ def observer_state(run):
         "local_slots": run.get("local_slots", 1),
         "disable_inspect_terrain": run.get("disable_inspect_terrain", False),
         "spatial_memory": run.get("spatial_memory", False),
+        "show_wait_count": show_wait_count(run),
+        "show_tile_count": run.get("show_tile_count", False),
         "agent_tools": run.get("agent_tools", False),
         **({"branch": run["branch"]} if run.get("branch") else {}),
         **{key: run[key] for key in ("limits", "batch") if key in run},

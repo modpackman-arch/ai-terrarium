@@ -614,6 +614,9 @@
         <p class="hint">Without inspection, marks are revealed automatically when an agent enters their tile.</p>
         <label class="toggle"><input type="checkbox" id="spatial-memory" checked> Include spatial memory in agent observations</label>
         <p class="hint">Agents recall places, sightings and unverified reports. Disabled and notes-only modes omit this summary. Observers can always review recorded sightings.</p>
+        <label class="toggle"><input type="checkbox" id="show-wait-count" checked> Show consecutive wait count</label>
+        <label class="toggle"><input type="checkbox" id="show-tile-count" checked> Show turns on the current tile</label>
+        <p class="hint">With the default prompt and automatic memory, each agent sees its own counts. Talking or inspecting ends a wait streak. Only moving resets the number of full turns on the tile.</p>
         <div id="thinking-field">
           <label for="thinking-tokens">Local output token limit with thinking</label>
           <input type="number" id="thinking-tokens" min="64" value="256" required>

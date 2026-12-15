@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, FiniteFloat, NonNegativeInt, PositiveInt, SecretStr, StrictInt
+from pydantic import AliasChoices, BaseModel, Field, FiniteFloat, NonNegativeInt, PositiveInt, SecretStr, StrictInt
 
 from . import abilities, analysis, environment, experiments, generations, messages, memory, observer, replay, run_setup, society, workspace
 from .experiments import MAX_ROUNDS, MIB, call_cap, hosted_calls, limits_for
@@ -31,7 +31,7 @@ from .storage import MAX_RUN_BYTES, Storage
 from .transactions import transaction
 from .world import (
     DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, MAX_AGENTS, MAX_LOCAL_AGENTS, SYSTEM_PROMPT,
-    acknowledge_signals, action_error, add_agent, advance, apply, choices,
+    acknowledge_signals, action_error, add_agent, advance, apply, automatic_context_enabled, choices,
     observe, nearby_destinations, observer_state, remaining_agents, round_agents, send_signal,
     tile_encounters, visible_terrain,
 )
@@ -130,6 +130,8 @@ class Start(BaseModel):
     memory_config: MemoryOptions | None = None
     disable_inspect_terrain: bool = False
     spatial_memory: bool = True
+    show_wait_count: bool = Field(True, strict=True, validation_alias=AliasChoices("show_wait_count", "wait_feedback"))
+    show_tile_count: bool = Field(True, strict=True)
     environment_config: environment.EnvironmentConfig | None = None
     generation_config: generations.GenerationConfig | None = None
     societies: bool = Field(False, strict=True)
@@ -282,6 +284,13 @@ def log_memory_event(store, run_id: int, agent: str, kind: str, round_num: int |
             raise
         except Exception:
             pass
+
+
+def _recall_view(observation):
+    """Keep the inbox intact, but don't search again on read mail or sent copies."""
+    if "messages" not in observation:
+        return observation
+    return {**observation, "messages": [msg for msg in observation["messages"] if msg.get("unread") is not False]}
 
 
 def _memory_query_text(observation: dict) -> str:
@@ -803,21 +812,23 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
     agent_model = person.get("model")
     reasoning = (snapshot["reasoning"] and snapshot["mode"] != "demo"
                  and (person["provider"] is not None or agent_model not in snapshot.get("local_no_thinking", [])))
-    neural_embeddings = await _ollama_memory_embeddings(
-        inference, store, snapshot, agent, observation
-    )
+    age_inbox = automatic_context_enabled(snapshot, person)
+    recall_view = _recall_view(observation) if age_inbox else observation
+    neural_embeddings = await _ollama_memory_embeddings(inference, store, snapshot, agent, recall_view)
     if mem_cfg["embedding_backend"] == "ollama" and not still_running(store, snapshot):
         return None
     retrieved = _inject_memories(
-        store, snapshot, agent, observation, neural_embeddings=neural_embeddings
+        store, snapshot, agent, recall_view, neural_embeddings=neural_embeddings
     ) or []
+    if "recalled_memories" in recall_view:
+        observation["recalled_memories"] = recall_view["recalled_memories"]
     if spatial_recall_enabled(snapshot, mem_cfg):
         atlas = store.spatial_memory(snapshot["id"], agent)
         if geography := atlas.context(observation["location"]):
             observation["spatial_memory"] = geography
     if memory.cognitive_enabled(mem_cfg) and _retrieval_enabled(mem_cfg) and snapshot["mode"] != "demo":
         history = store.cognitive_memory(snapshot["id"], agent, mem_cfg)
-        if candidates := history.recall(snapshot["round"], observation):
+        if candidates := history.recall(snapshot["round"], recall_view):
             observation.setdefault("recalled_memories", []).extend(candidates[:mem_cfg["retrieval_count"]])
     retrieved_before = [m["id"] for m in observation.get("recalled_memories", [])]
     schema = hosted_schema(options) if person["provider"] else action_schema(options)
@@ -857,7 +868,7 @@ async def request_turn(store, inference, path, keys, snapshot, agent):
             person["calls"] += 1
         identity = {"agent": agent, "round": run["round"], "attempt": run["attempts"]}
         acknowledge_signals(run, agent, view, identity["attempt"])
-        messages.acknowledge(person, view)
+        messages.acknowledge(person, view, track_age=age_inbox)
         events = []
         if attempt == 0:
             seen = set(person.get("seen_actions", []))

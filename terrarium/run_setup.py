@@ -5,15 +5,17 @@ from pathlib import Path
 
 from .generations import people
 from .habitat import dimensions
-from .world import DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, SYSTEM_PROMPT, create_run
+from .world import DEFAULT_THINKING_TOKENS, LOCAL_RUN_MODES, SYSTEM_PROMPT, create_run, show_wait_count
 
 
 def instantiate(config, seed, now):
     """Create a fresh world from a credential-free, validated template."""
-    options = config["options"]
-    run = create_run(seed, config["count"], config["mode"], now, **{
-        **options, "spawns": [tuple(s) if s else None for s in options["spawns"]]
-    })
+    options = config["options"].copy()
+    options["show_wait_count"] = show_wait_count(options)
+    options.pop("wait_feedback", None)
+    options.setdefault("show_tile_count", False)
+    options["spawns"] = [tuple(s) if s else None for s in options["spawns"]]
+    run = create_run(seed, config["count"], config["mode"], now, **options)
     run["limits"] = config["limits"]
     run["deadline"] = now + 60 * run["limits"]["minutes"]
     for agent, profile in config["profiles"].items():
@@ -76,6 +78,8 @@ def capture(run, engine=None, build=None):
         "workspace_width": run.get("workspace_width"), "workspace_height": run.get("workspace_height"),
         "disable_inspect_terrain": run.get("disable_inspect_terrain", False),
         "spatial_memory": run.get("spatial_memory", False),
+        "show_wait_count": show_wait_count(run),
+        "show_tile_count": run.get("show_tile_count", False),
         "environment_config": run.get("environment", {}).get("config"),
         **({"generation_config": run["generations"]["config"]} if run.get("generations") else {}),
         "societies": bool(run.get("society")),

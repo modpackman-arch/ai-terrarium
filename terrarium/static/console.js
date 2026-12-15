@@ -1359,6 +1359,8 @@ el("copy-run").onclick = async () => {
     el("reason").checked = setup.reasoning;
     el("disable-inspect-terrain").checked = setup.disable_inspect_terrain ?? false;
     el("spatial-memory").checked = setup.spatial_memory ?? false;
+    el("show-wait-count").checked = setup.show_wait_count ?? setup.wait_feedback ?? true;
+    el("show-tile-count").checked = setup.show_tile_count ?? true;
     el("round-limit").value = setup.round_limit ?? "";
     batchMode(false);
     copyLimits(setup.limits);
@@ -1555,6 +1557,8 @@ el("run-form").onsubmit = async event => {
       agents: Number(el("initial").value), reasoning: el("reason").checked,
       disable_inspect_terrain: el("disable-inspect-terrain").checked,
       spatial_memory: el("spatial-memory").checked,
+      show_wait_count: el("show-wait-count").checked,
+      show_tile_count: el("show-tile-count").checked,
       environment_config: environmentConfig(),
       generation_config: generationConfig(),
       societies: el("societies").checked,

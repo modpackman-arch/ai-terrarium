@@ -42,8 +42,10 @@ def test_local_speech_uses_the_shared_snapshot_and_contact_requires_a_reply(tmp_
         assert "messages" not in view(run, "03")
         assert "direct" not in view(run, "02")["actions"]
         answer = {"action": "reply_message", "reply_to": heard["ref"], "text": "I am here."}
+        assert "reply_message" not in view(run, "02")["actions"]
         assert apply(run, "02", answer, "too-far")["text"] == "The speaker is out of range."
         run["agents"]["02"]["x"] = 11
+        assert not action_error(view(run, "02")["actions"], answer)
         response = apply(run, "02", answer, "nearby-reply")
         assert response["contact"] and response["reply_to"] == heard["ref"]
         assert view(run, "01")["actions"]["direct"]["to"] == ["02"]

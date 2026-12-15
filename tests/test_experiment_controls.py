@@ -208,7 +208,7 @@ def test_run_setup_preserves_hosted_configuration_without_credentials(tmp_path, 
     with TestClient(app_for(path), base_url="http://127.0.0.1") as client:
         run = client.post("/api/runs", json={
             "mode": "api", "seed": 19, "width": 64, "height": 50, "parallel": False, "reasoning": False,
-            "disable_inspect_terrain": True,
+            "disable_inspect_terrain": True, "show_wait_count": False, "show_tile_count": False,
             "hosted": [{"provider": "openrouter", "model": "example/original", "api_key": "test-hosted-key",
                         "system_prompt": "Choose carefully.", "count": 2, "budget": 12}],
         }).json()
@@ -218,6 +218,8 @@ def test_run_setup_preserves_hosted_configuration_without_credentials(tmp_path, 
         assert setup["build"] == bundle["current_build"]
         assert (setup["seed"], setup["height"], setup["parallel"], setup["reasoning"]) == (19, 50, False, False)
         assert setup["disable_inspect_terrain"] is True
+        assert run["show_wait_count"] is setup["show_wait_count"] is False
+        assert run["show_tile_count"] is setup["show_tile_count"] is False
         assert setup["hosted"] == [{"provider": "openrouter", "model": "example/original",
                                      "system_prompt": "Choose carefully.", "count": 2, "budget": 12}]
         assert "test-hosted-key" not in json.dumps(bundle)
@@ -251,6 +253,8 @@ def test_mixed_run_starts_both_lineups_and_copies_them_without_keys(tmp_path, mo
         setup = saved.json()["setup"]
         assert (setup["mode"], setup["agents"], setup["engine"], setup["local_slots"]) == ("mixed", 6, "ollama", 4)
         assert setup["local"] == [local] and setup["hosted"] == [hosted]
+        assert run["show_wait_count"] is setup["show_wait_count"] is True
+        assert run["show_tile_count"] is setup["show_tile_count"] is True
         assert key not in result.text + saved.text + client.get(run_url + "/export").text
 
 

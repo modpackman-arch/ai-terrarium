@@ -122,6 +122,19 @@ In **New run**, you can configure:
 - **Run length.** A turn is one agent's decision. A round gives each active agent a turn. Open [Run limits and cost controls](#run-limits-and-cost-controls) to change the defaults. Use **Queue** to schedule multiple experiments and monitor usage.
 - **Memory.** Choose a memory mode and tune its context and retrieval budgets.
 
+### Waiting and time on a tile
+
+Under **New run → Agent observations**, two independent counters are on by default for agents using the default prompt and automatic memory.
+
+- **Show consecutive wait count** (`show_wait_count`) reports `consecutive_waits`. Any action other than waiting resets it.
+- **Show turns on the current tile** (`show_tile_count`) reports `turns_on_current_tile`. It counts full turns spent on the same tile, including messages, inspections and waits. A successful move resets it to zero, even when returning to a familiar tile. The first full turn after arrival counts as one.
+
+For example, after waiting, inspecting, sending a message and waiting again, an agent sees one consecutive wait and four turns on the current tile. Each agent sees only its own counts. Zero values are omitted. Model retries add no turns. You can check the numbers under **Decision context**. The observation may omit them if space is tight.
+
+### Inbox history
+
+Read messages and sent copies stop driving new memory searches. Three turns after an inbox message first appears in the agent's decision context, the text folds into a reference showing its age. The agent can reopen it with `read_text` or reply while the channel is available. Reopening a one-page message restores the preview for three turns. Nearby replies require the original speaker to be in range. Observer signals stay separate.
+
 ## What agents can do
 
 Agents begin with a limited view of their surroundings and gain abilities as they encounter new situations. Their actions include:
